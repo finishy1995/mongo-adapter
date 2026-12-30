@@ -99,6 +99,7 @@ func TestHandshake(t *testing.T) {
 				bson.E{Key: "minWireVersion", Value: 0},
 				bson.E{Key: "maxWireVersion", Value: 21},
 				bson.E{Key: "maxMessageSizeBytes", Value: 48_000_000},
+				bson.E{Key: "maxWriteBatchSize", Value: 100_000},
 				bson.E{Key: "logicalSessionTimeoutMinutes", Value: 30},
 			))
 			doc := document(t, bson.D{{Key: name, Value: 1}, {Key: "$db", Value: "other"}})
@@ -109,7 +110,8 @@ func TestHandshake(t *testing.T) {
 			}
 			if got[field] != true || got["primary"] != addr || got["me"] != addr || !reflect.DeepEqual(got["hosts"], bson.A{addr}) ||
 				got["setName"] != nil || got["minWireVersion"] != int32(0) || got["maxWireVersion"] != int32(21) ||
-				got["logicalSessionTimeoutMinutes"] != int32(30) || got["maxMessageSizeBytes"] != int32(48_000_000) {
+				got["logicalSessionTimeoutMinutes"] != int32(30) || got["maxMessageSizeBytes"] != int32(maxCommandSize) ||
+				got["maxWriteBatchSize"] != int32(maxInlineBatch) {
 				t.Errorf("unexpected handshake %v", got)
 			}
 			if ev := mt.GetStartedEvent(); ev == nil || ev.DatabaseName != "admin" || ev.CommandName != name {
@@ -122,10 +124,10 @@ func TestHandshake(t *testing.T) {
 func TestSpecialCommands(t *testing.T) {
 	mt := mockBackend(t)
 	got := messageHandle(bson.D{{Key: "getnonce", Value: 1}})
-	if got["ok"] != 1 || !regexp.MustCompile("^[a-zA-Z0-9]{16}$").MatchString(got["nonce"].(string)) {
+	if got.Lookup("ok").Int32() != 1 || !regexp.MustCompile("^[a-zA-Z0-9]{16}$").MatchString(got.Lookup("nonce").StringValue()) {
 		t.Fatalf("nonce reply %v", got)
 	}
-	if got := messageHandle(bson.D{{Key: "$db", Value: "admin"}}); got["ok"] != 0 {
+	if got := messageHandle(bson.D{{Key: "$db", Value: "admin"}}); got.Lookup("ok").Int32() != 0 {
 		t.Fatalf("empty command: %v", got)
 	}
 	if mt.GetStartedEvent() != nil {

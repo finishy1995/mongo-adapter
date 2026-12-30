@@ -9,8 +9,11 @@ import (
 
 var db *mongo.Client
 
-func RegisterMongoDB(client *mongo.Client) {
+// RegisterMongoDB installs the upstream before serving and returns the previous client.
+func RegisterMongoDB(client *mongo.Client) *mongo.Client {
+	previous := db
 	db = client
+	return previous
 }
 
 func RegisterMongoDBByURI(uri string) error {

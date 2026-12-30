@@ -31,11 +31,15 @@ func getRandomString(length int) string {
 
 // Read a single document without allocating based on an untrusted length.
 func readBSONBytes(buf *bytes.Buffer) (bson.Raw, error) {
+	return readBSON(buf, maxDocumentSize)
+}
+
+func readBSON(buf *bytes.Buffer, limit int) (bson.Raw, error) {
 	if buf.Len() < 4 {
 		return nil, fmt.Errorf("missing BSON length")
 	}
 	n := int(binary.LittleEndian.Uint32(buf.Bytes()))
-	if n < 5 || n > buf.Len() || n > 16*1024*1024 {
+	if n < 5 || n > buf.Len() || n > limit {
 		return nil, fmt.Errorf("invalid BSON length %d", n)
 	}
 	raw := bson.Raw(buf.Next(n))

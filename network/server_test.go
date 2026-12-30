@@ -7,20 +7,26 @@ import (
 	"io"
 	"net"
 	"testing"
+	"time"
 
 	"finishy1995/mongo-adapter/protocol"
 
 	"github.com/panjf2000/gnet/v2"
 	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/mongo/integration/mtest"
 )
 
 // Match gnet's non-consuming Peek and separate inbound and outbound buffers.
 type testConn struct {
 	gnet.Conn
+	ctx                 any
 	input               []byte
 	output              bytes.Buffer
 	peekErr, discardErr error
 }
+
+func (c *testConn) Context() any       { return c.ctx }
+func (c *testConn) SetContext(ctx any) { c.ctx = ctx }
 
 func (c *testConn) Peek(n int) ([]byte, error) {
 	if c.peekErr != nil {
@@ -94,6 +100,60 @@ func TestTrafficPipelining(t *testing.T) {
 	}
 	if c.output.Len() != 0 {
 		t.Fatal("unexpected extra reply")
+	}
+}
+
+type slowConn struct {
+	testConn
+	wakes chan struct{}
+}
+
+func (c *slowConn) OutboundBuffered() int { return c.output.Len() }
+func (c *slowConn) Wake(gnet.AsyncCallback) error {
+	c.wakes <- struct{}{}
+	return nil
+}
+
+func TestExhaustWaitsForSlowReader(t *testing.T) {
+	mt := mtest.New(t, mtest.NewOptions().ClientType(mtest.Mock).ShareClient(true))
+	previous := protocol.RegisterMongoDB(mt.Client)
+	t.Cleanup(func() { protocol.RegisterMongoDB(previous) })
+	mt.AddMockResponses(
+		mtest.CreateCursorResponse(99, "db.items", mtest.FirstBatch, bson.D{{Key: "_id", Value: 1}}),
+		mtest.CreateCursorResponse(0, "db.items", mtest.NextBatch, bson.D{{Key: "_id", Value: 2}}),
+		mtest.CreateSuccessResponse(),
+	)
+	s := &Server{protocolServer: protocol.NewServer()}
+	packet := make([]byte, 16)
+	packet = binary.LittleEndian.AppendUint32(packet, 64) // exhaust
+	packet = append(packet, "db.items\x00"...)
+	packet = append(packet, make([]byte, 8)...) // skip, numberToReturn
+	packet = append(packet, 5, 0, 0, 0, 0)      // empty filter
+	binary.LittleEndian.PutUint32(packet, uint32(len(packet)))
+	binary.LittleEndian.PutUint32(packet[4:], 11)
+	binary.LittleEndian.PutUint32(packet[12:], uint32(protocol.OP_QUERY))
+	c := &slowConn{wakes: make(chan struct{}, 2)}
+	c.input = append(packet, ping(t, 12)...)
+	for range 2 {
+		if s.OnTraffic(c) != gnet.None || c.Context() == nil || len(mt.GetAllStartedEvents()) != 1 {
+			t.Fatal("fetched more documents or processed the ping before the first reply drained")
+		}
+		select {
+		case <-c.wakes:
+		case <-time.After(time.Second):
+			t.Fatal("no wake scheduled for exhaust cursor")
+		}
+	}
+	c.output.Reset()
+	if s.OnTraffic(c) != gnet.None || c.Context() != nil || len(c.input) != 0 {
+		t.Fatal("failed to finish exhaust and resume pipelined traffic")
+	}
+	for _, id := range []uint32{11, 12} {
+		out := c.output.Bytes()
+		if len(out) < 16 || binary.LittleEndian.Uint32(out[8:]) != id {
+			t.Fatalf("missing or out-of-order reply for %d", id)
+		}
+		c.output.Next(int(binary.LittleEndian.Uint32(out)))
 	}
 }
 

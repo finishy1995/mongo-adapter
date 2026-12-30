@@ -21,8 +21,9 @@ import (
 
 type loopbackServer struct {
 	*Server
-	ready   chan struct{}
-	bootErr error
+	ready        chan struct{}
+	bootErr      error
+	previousAddr string
 }
 
 func (s *loopbackServer) OnBoot(eng gnet.Engine) gnet.Action {
@@ -31,7 +32,7 @@ func (s *loopbackServer) OnBoot(eng gnet.Engine) gnet.Action {
 	if s.bootErr != nil {
 		return gnet.Shutdown
 	}
-	protocol.RegisterExposeAddress(s.address)
+	s.previousAddr = protocol.RegisterExposeAddress(s.address)
 	action := s.Server.OnBoot(eng)
 	close(s.ready)
 	return action
@@ -68,6 +69,7 @@ func startLoopback(t *testing.T) string {
 		t.Fatal("timeout starting gnet")
 	}
 	t.Cleanup(func() {
+		defer protocol.RegisterExposeAddress(s.previousAddr)
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if err := s.eng.Stop(ctx); err != nil {
@@ -99,11 +101,8 @@ func startMockAdapter(t *testing.T) string {
 			bson.E{Key: "n", Value: 7},
 		))
 	}
-	protocol.RegisterMongoDB(mt.Client)
-	t.Cleanup(func() {
-		protocol.RegisterMongoDB(nil)
-		protocol.RegisterExposeAddress("127.0.0.1:27017")
-	})
+	previous := protocol.RegisterMongoDB(mt.Client)
+	t.Cleanup(func() { protocol.RegisterMongoDB(previous) })
 	return startLoopback(t)
 }
 

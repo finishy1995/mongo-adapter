@@ -28,16 +28,20 @@ func runHook(hook Hook, event RequestEvent) {
 	hook(event)
 }
 
-func commandSucceeded(result bson.M) bool {
-	if _, ok := result["writeConcernError"]; ok {
+func commandSucceeded(result bson.Raw) bool {
+	if result.Lookup("writeConcernError").Type != 0 || result.Lookup("writeErrors", "0").Type != 0 {
 		return false
 	}
-	if errs, ok := result["writeErrors"].(bson.A); ok && len(errs) > 0 {
+	if n, ok := result.Lookup("nErrors").AsInt64OK(); ok && n > 0 {
 		return false
 	}
-	switch result["ok"] {
-	case 1, int32(1), int64(1), float64(1), true:
-		return true
+	ok := result.Lookup("ok")
+	if b, valid := ok.BooleanOK(); valid {
+		return b
 	}
-	return false
+	if f, valid := ok.DoubleOK(); valid {
+		return f == 1
+	}
+	n, valid := ok.AsInt64OK()
+	return valid && n == 1
 }

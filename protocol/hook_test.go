@@ -41,12 +41,12 @@ func TestRequestHooks(t *testing.T) {
 
 func TestCommandSucceeded(t *testing.T) {
 	for _, ok := range []any{1, int32(1), int64(1), float64(1), true} {
-		if !commandSucceeded(bson.M{"ok": ok}) {
+		if !commandSucceeded(encodeReply(bson.M{"ok": ok})) {
 			t.Errorf("success value %T rejected", ok)
 		}
 	}
-	for _, doc := range []bson.M{nil, {"ok": 0}, {"ok": 1, "writeErrors": bson.A{bson.M{"code": 11000}}}, {"ok": 1, "writeConcernError": bson.M{}}} {
-		if commandSucceeded(doc) {
+	for _, doc := range []bson.M{nil, {"ok": 0}, {"ok": 1, "nErrors": 1}, {"ok": 1, "writeErrors": bson.A{bson.M{"code": 11000}}}, {"ok": 1, "writeConcernError": bson.M{}}} {
+		if commandSucceeded(encodeReply(doc)) {
 			t.Errorf("counted error as success: %v", doc)
 		}
 	}

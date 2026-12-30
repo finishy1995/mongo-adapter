@@ -100,34 +100,35 @@ func TestInvalidFrames(t *testing.T) {
 	invalidBSON := bytes.Clone(ping)
 	invalidBSON[len(invalidBSON)-1] = 1
 	cases := map[string][]byte{
-		"short header":         msg[:15],
-		"negative length":      withLength(0xffffffff),
-		"length below header":  withLength(15),
-		"short frame":          msg[:len(msg)-1],
-		"extra frame bytes":    append(query, 0),
-		"unsupported opcode":   frame(OP_INSERT, ping),
-		"short flags":          frame(OP_MSG, []byte{0, 0, 0}),
-		"missing body":         frame(OP_MSG, make([]byte, 4)),
-		"missing BSON":         frame(OP_MSG, msgBody(nil)),
-		"duplicate body":       frame(OP_MSG, append(msgBody(ping), append([]byte{0}, ping...)...)),
-		"unsupported sequence": frame(OP_MSG, append(msgBody(ping), 1)),
-		"unknown kind":         frame(OP_MSG, []byte{0, 0, 0, 0, 9}),
-		"required flag":        frame(OP_MSG, append([]byte{4, 0, 0, 0, 0}, ping...)),
-		"invalid BSON":         frame(OP_MSG, msgBody(invalidBSON)),
-		"empty command":        frame(OP_MSG, msgBody([]byte{5, 0, 0, 0, 0})),
-		"zero document size":   frame(OP_MSG, msgBody([]byte{0, 0, 0, 0})),
-		"document overrun":     frame(OP_MSG, msgBody(ping[:len(ping)-1])),
-		"short query flags":    frame(OP_QUERY, []byte{0}),
-		"collection query":     frame(OP_QUERY, queryBody("db.collection", ping)),
-		"missing database":     frame(OP_QUERY, queryBody(".$cmd", ping)),
-		"missing terminator":   frame(OP_QUERY, []byte{0, 0, 0, 0, 'd', 'b'}),
-		"missing skip":         frame(OP_QUERY, queryBody("db.$cmd", nil)[:12]),
-		"missing return":       frame(OP_QUERY, queryBody("db.$cmd", nil)[:16]),
-		"missing query":        frame(OP_QUERY, queryBody("db.$cmd", nil)),
-		"invalid query":        frame(OP_QUERY, queryBody("db.$cmd", invalidBSON)),
-		"truncated query":      frame(OP_QUERY, queryBody("db.$cmd", ping[:6])),
-		"truncated selector":   frame(OP_QUERY, queryBody("db.$cmd", append(ping, 1))),
-		"extra selector":       frame(OP_QUERY, queryBody("db.$cmd", bytes.Repeat(ping, 3))),
+		"short header":        msg[:15],
+		"negative length":     withLength(0xffffffff),
+		"length below header": withLength(15),
+		"short frame":         msg[:len(msg)-1],
+		"extra frame bytes":   append(query, 0),
+		"unsupported opcode":  frame(OP_COMMAND, ping),
+		"invalid insert":      frame(OP_INSERT, ping),
+		"short flags":         frame(OP_MSG, []byte{0, 0, 0}),
+		"missing body":        frame(OP_MSG, make([]byte, 4)),
+		"missing BSON":        frame(OP_MSG, msgBody(nil)),
+		"duplicate body":      frame(OP_MSG, append(msgBody(ping), append([]byte{0}, ping...)...)),
+		"truncated sequence":  frame(OP_MSG, append(msgBody(ping), 1)),
+		"unknown kind":        frame(OP_MSG, []byte{0, 0, 0, 0, 9}),
+		"required flag":       frame(OP_MSG, append([]byte{4, 0, 0, 0, 0}, ping...)),
+		"invalid BSON":        frame(OP_MSG, msgBody(invalidBSON)),
+		"empty command":       frame(OP_MSG, msgBody([]byte{5, 0, 0, 0, 0})),
+		"zero document size":  frame(OP_MSG, msgBody([]byte{0, 0, 0, 0})),
+		"document overrun":    frame(OP_MSG, msgBody(ping[:len(ping)-1])),
+		"short query flags":   frame(OP_QUERY, []byte{0}),
+		"missing collection":  frame(OP_QUERY, queryBody("db.", ping)),
+		"missing database":    frame(OP_QUERY, queryBody(".$cmd", ping)),
+		"missing terminator":  frame(OP_QUERY, []byte{0, 0, 0, 0, 'd', 'b'}),
+		"missing skip":        frame(OP_QUERY, queryBody("db.$cmd", nil)[:12]),
+		"missing return":      frame(OP_QUERY, queryBody("db.$cmd", nil)[:16]),
+		"missing query":       frame(OP_QUERY, queryBody("db.$cmd", nil)),
+		"invalid query":       frame(OP_QUERY, queryBody("db.$cmd", invalidBSON)),
+		"truncated query":     frame(OP_QUERY, queryBody("db.$cmd", ping[:6])),
+		"truncated selector":  frame(OP_QUERY, queryBody("db.$cmd", append(ping, 1))),
+		"extra selector":      frame(OP_QUERY, queryBody("db.$cmd", bytes.Repeat(ping, 3))),
 	}
 	for name, packet := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -182,25 +183,26 @@ func TestMsgFlags(t *testing.T) {
 
 func TestUnencodableReply(t *testing.T) {
 	var conn bytes.Buffer
-	if NewServer().sendResponse(&conn, 1, OP_MSG, bson.M{"value": make(chan int)}) || conn.Len() != 0 {
+	if NewServer().sendResponse(&conn, 1, OP_MSG, encodeReply(bson.M{"value": make(chan int)})) || conn.Len() != 0 {
 		t.Error("reported success or wrote data after BSON marshal error")
 	}
 }
 
 func FuzzDecodeCommand(f *testing.F) {
 	ping := document(f, bson.D{{Key: "ping", Value: 1}})
-	f.Add(false, msgBody(ping))
-	f.Add(true, queryBody("db.$cmd", ping))
-	f.Add(true, queryBody("db.$cmd", bytes.Repeat(ping, 2)))
-	f.Add(false, make([]byte, 4))
-	f.Fuzz(func(t *testing.T, legacy bool, body []byte) {
-		op := OP_MSG
-		if legacy {
-			op = OP_QUERY
-		}
-		cmd, noReply, err := decodeCommand(op, body)
-		if err == nil && (len(cmd) == 0 || legacy && noReply) {
-			t.Fatalf("invalid decoded command: %v, noReply=%v", cmd, noReply)
+	f.Add(OP_MSG, msgBody(ping))
+	f.Add(OP_QUERY, queryBody("db.$cmd", ping))
+	f.Add(OP_QUERY, queryBody("db.$cmd", bytes.Repeat(ping, 2)))
+	f.Add(OP_QUERY, queryBody("db.items", ping))
+	f.Add(OP_INSERT, append([]byte("\x00\x00\x00\x00db.items\x00"), ping...))
+	f.Add(OP_GET_MORE, append([]byte("\x00\x00\x00\x00db.items\x00"), make([]byte, 12)...))
+	insert := document(f, bson.D{{Key: "insert", Value: "items"}})
+	f.Add(OP_MSG, append(msgBody(insert), sequence("documents", ping)...))
+	f.Add(OP_MSG, make([]byte, 4))
+	f.Fuzz(func(t *testing.T, op int32, body []byte) {
+		req, err := decodeCommand(op, body)
+		if err == nil && (len(req.doc) == 0 || op == OP_QUERY && req.noReply) {
+			t.Fatalf("invalid decoded command: %v, noReply=%v", req.doc, req.noReply)
 		}
 	})
 }

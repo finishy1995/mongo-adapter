@@ -11,8 +11,11 @@ import (
 
 var exposeAddr = "127.0.0.1:27017"
 
-func RegisterExposeAddress(addr string) {
+// RegisterExposeAddress sets the discovery address and returns the previous address.
+func RegisterExposeAddress(addr string) string {
+	previous := exposeAddr
 	exposeAddr = addr
+	return previous
 }
 
 func getValueFromD(doc bson.D, key string) (interface{}, bool) {
@@ -43,13 +46,22 @@ func commandDocument(message bson.D) bson.D {
 	return cmd
 }
 
-func messageHandle(message bson.D) bson.M {
+func encodeReply(doc bson.M) bson.Raw {
+	raw, err := bson.Marshal(doc)
+	if err != nil {
+		log.Errorf("Error marshaling response: %v", err)
+		return nil
+	}
+	return raw
+}
+
+func messageHandle(message bson.D) bson.Raw {
 	if db == nil {
-		return bson.M{"ok": 0, "errmsg": "MongoDB server connection error"}
+		return encodeReply(bson.M{"ok": 0, "errmsg": "MongoDB server connection error"})
 	}
 	cmd := commandDocument(message)
 	if len(cmd) == 0 || cmd[0].Key == "" {
-		return bson.M{"ok": 0, "errmsg": "Missing command"}
+		return encodeReply(bson.M{"ok": 0, "errmsg": "Missing command"})
 	}
 
 	database := getDBFromD(message)
@@ -58,18 +70,22 @@ func messageHandle(message bson.D) bson.M {
 	switch name {
 	case "getnonce":
 		// Legacy compatibility only. This does not authenticate a client.
-		return bson.M{"nonce": getRandomString(16), "ok": 1}
+		return encodeReply(bson.M{"nonce": getRandomString(16), "ok": 1})
 	case "ismaster", "isMaster", "hello":
 		handshake = true
 		database = "admin"
 		cmd = bson.D{{Key: name, Value: 1}}
 	}
 
-	var result bson.M
-	err := db.Database(database).RunCommand(context.Background(), cmd).Decode(&result)
+	// The driver also returns the original BSON on command and write errors.
+	// Preserve error codes, partial results, BSON types and nested key order.
+	result, err := db.Database(database).RunCommand(context.Background(), cmd).Raw()
 	if err != nil {
 		log.Warnf("MongoDB command %s failed: %T", name, err)
-		return bson.M{"ok": 0, "errmsg": err.Error()}
+		if len(result) == 0 {
+			return encodeReply(bson.M{"ok": 0, "errmsg": err.Error()})
+		}
+		return result
 	}
 	if !handshake {
 		return result
@@ -84,10 +100,17 @@ func messageHandle(message bson.D) bson.M {
 	} else {
 		response["ismaster"] = true
 	}
-	for _, key := range []string{"minWireVersion", "maxWireVersion", "logicalSessionTimeoutMinutes", "maxBsonObjectSize", "maxMessageSizeBytes", "maxWriteBatchSize"} {
-		if v, ok := result[key]; ok {
+	for _, key := range []string{"minWireVersion", "maxWireVersion", "logicalSessionTimeoutMinutes", "maxBsonObjectSize"} {
+		if v, err := result.LookupErr(key); err == nil {
 			response[key] = v
 		}
 	}
-	return response
+	// Let the SDK split batches so it preserves ordering, indexes and partial
+	// errors across requests. Never increase a smaller limit from the server.
+	for key, limit := range map[string]int64{"maxMessageSizeBytes": maxCommandSize, "maxWriteBatchSize": maxInlineBatch} {
+		if n, ok := result.Lookup(key).AsInt64OK(); ok {
+			response[key] = int32(min(n, limit))
+		}
+	}
+	return encodeReply(response)
 }

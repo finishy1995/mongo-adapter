@@ -49,6 +49,9 @@ func (s *Server) OnOpen(c gnet.Conn) (out []byte, action gnet.Action) {
 }
 
 func (s *Server) OnClose(c gnet.Conn, err error) (action gnet.Action) {
+	if cursor, ok := c.Context().(*protocol.ExhaustCursor); ok {
+		cursor.Close()
+	}
 	if err != nil && !errors.Is(err, io.EOF) {
 		log.Errorf("Client disconnected with error: %v, addr: %s", err, c.RemoteAddr())
 		return
@@ -58,6 +61,22 @@ func (s *Server) OnClose(c gnet.Conn, err error) (action gnet.Action) {
 }
 
 func (s *Server) OnTraffic(c gnet.Conn) (action gnet.Action) {
+	if cursor, ok := c.Context().(*protocol.ExhaustCursor); ok {
+		// Wait for a slow reader before fetching another batch. Only Wake is
+		// called outside the event loop.
+		if c.OutboundBuffered() != 0 {
+			time.AfterFunc(10*time.Millisecond, func() { _ = c.Wake(nil) })
+			return gnet.None
+		}
+		more, sent := cursor.Next(c)
+		if !sent {
+			return gnet.Close
+		}
+		if more {
+			return wake(c)
+		}
+		c.SetContext(nil)
+	}
 	for {
 		header, err := c.Peek(protocol.HeaderSize)
 		if errors.Is(err, io.ErrShortBuffer) {
@@ -80,8 +99,18 @@ func (s *Server) OnTraffic(c gnet.Conn) (action gnet.Action) {
 		if n, err := c.Discard(length); err != nil || n != length {
 			return gnet.Close
 		}
+		if _, ok := c.Context().(*protocol.ExhaustCursor); ok {
+			return wake(c)
+		}
 	}
 	return
+}
+
+func wake(c gnet.Conn) gnet.Action {
+	if err := c.Wake(nil); err != nil {
+		return gnet.Close
+	}
+	return gnet.None
 }
 
 func (s *Server) OnTick() (delay time.Duration, action gnet.Action) {

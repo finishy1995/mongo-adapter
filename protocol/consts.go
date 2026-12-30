@@ -3,6 +3,12 @@ package protocol
 const (
 	HeaderSize     = 16
 	MaxMessageSize = 48_000_000
+
+	maxDocumentSize = 16 << 20
+	// RunCommand embeds sequences as BSON arrays. Reserve space within the
+	// server's 32 KiB command allowance for array keys and driver metadata.
+	maxCommandSize = maxDocumentSize + (16 << 10)
+	maxInlineBatch = 1000
 )
 
 const (
