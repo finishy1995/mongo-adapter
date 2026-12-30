@@ -132,3 +132,12 @@ func TestConnectionCallbacks(t *testing.T) {
 		t.Error("unexpected timer")
 	}
 }
+
+func TestMustStartRejectsMissingAddress(t *testing.T) {
+	defer func() {
+		if recover() == nil {
+			t.Fatal("server accepted an empty listen address")
+		}
+	}()
+	NewServerAndMustStart("", protocol.NewServer())
+}

@@ -1,37 +1,84 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 
 	"finishy1995/mongo-adapter/library/log"
 	"finishy1995/mongo-adapter/network"
+	"finishy1995/mongo-adapter/plugins"
 	"finishy1995/mongo-adapter/protocol"
 )
 
-func main() {
-	// 定义命令行参数
-	logLevel := flag.String("loglevel", "INFO", "log level: DEBUG, INFO, WARN, ERROR")
-	uri := flag.String("uri", "", "MongoDB URI (e.g., mongodb://user:pass@host/db)")
-	listenAddr := flag.String("listen", "0.0.0.0:27017", "listen address (e.g., 0.0.0.0:27017)")
-	// 对外服务暴露的地址，即外面的应用链接这个服务，访问哪个地址
-	exposeAddr := flag.String("expose", "127.0.0.1:27017", "expose address (e.g., 1.1.1.1:27017)")
+type config struct {
+	uri, listen, expose, logLevel string
+	metrics                       *plugins.Metrics
+}
 
-	flag.Parse()
-
-	if *uri == "" {
-		fmt.Fprintf(os.Stderr, "Error: -uri parameter is required\n")
-		flag.Usage()
-		os.Exit(1)
+func parseConfig(args []string, stderr io.Writer) (config, error) {
+	var cfg config
+	flags := flag.NewFlagSet("mongo-adapter", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	flags.StringVar(&cfg.uri, "uri", "", "upstream MongoDB URI (required)")
+	flags.StringVar(&cfg.listen, "listen", "0.0.0.0:27017", "local listen address")
+	flags.StringVar(&cfg.expose, "expose", "127.0.0.1:27017", "address advertised to clients")
+	flags.StringVar(&cfg.logLevel, "loglevel", "INFO", "DEBUG, INFO, WARN, ERROR")
+	names := flags.String("plugins", "", "comma-separated metrics: status,tps")
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			flags.SetOutput(stderr)
+			flags.Usage()
+		}
+		return cfg, err
 	}
+	if flags.NArg() != 0 {
+		return cfg, errors.New("unexpected positional arguments")
+	}
+	if cfg.uri == "" {
+		return cfg, errors.New("-uri parameter is required")
+	}
+	var err error
+	cfg.metrics, err = plugins.New(*names)
+	return cfg, err
+}
 
-	// 设置日志等级
-	log.SetLevelWithString(*logLevel)
-	// 注册 MongoDB
-	protocol.RegisterMongoDBByURI(*uri)
-	// 注册对外服务暴露的地址
-	protocol.RegisterExposeAddress(*exposeAddr)
-	// 启动服务
-	network.NewServerAndMustStart(*listenAddr, protocol.NewServer())
+func serve(cfg config) error {
+	log.SetLevelWithString(cfg.logLevel)
+	if err := protocol.RegisterMongoDBByURI(cfg.uri); err != nil {
+		// Driver parse errors may include credentials from the URI.
+		return errors.New("cannot initialize MongoDB client, check -uri")
+	}
+	defer protocol.DisconnectMongoDB(context.Background())
+	protocol.RegisterExposeAddress(cfg.expose)
+	var hooks []protocol.Hook
+	if cfg.metrics != nil {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go cfg.metrics.Run(ctx)
+		hooks = append(hooks, cfg.metrics.Observe)
+	}
+	return network.ListenAndServe(cfg.listen, protocol.NewServer(hooks...))
+}
+
+func run(args []string, stderr io.Writer) int {
+	cfg, err := parseConfig(args, stderr)
+	if errors.Is(err, flag.ErrHelp) {
+		return 0
+	}
+	if err == nil {
+		err = serve(cfg)
+	}
+	if err != nil {
+		fmt.Fprintln(stderr, "Error:", err)
+		return 1
+	}
+	return 0
+}
+
+func main() {
+	os.Exit(run(os.Args[1:], os.Stderr))
 }

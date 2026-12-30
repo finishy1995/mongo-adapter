@@ -1,91 +1,38 @@
 # mongo-adapter
 
-A lightweight, stateless protocol adapter and proxy for MongoDB, written in Go.
-Designed to act as a transparent proxy between MongoDB clients and servers, it enables features like traffic filtering, statistics collection, and custom command processing—all without modifying MongoDB itself or your managed MongoDB services.
+A Go proxy for MongoDB command traffic. It accepts plain TCP from trusted clients and uses the MongoDB Go driver for the upstream connection, including TLS and credentials configured in the URI.
 
-Key features:
+## Run
 
-- **Stateless and highly scalable**: Deploy multiple mongo-adapter instances behind a load balancer for horizontal scaling and high availability.
-- **Offload operational tasks**: Move rate limiting, traffic monitoring, and audit logging from your MongoDB server to the proxy layer—improving security and reducing load on your primary database infrastructure.
-- **Protocol bridging for non-official SDKs**: Enable legacy or unofficial MongoDB clients that lack TLS/SSL support (such as some community drivers or SDKs) to connect securely to managed MongoDB services like Atlas.
-- **Powerful extension point**: Add advanced features or enforce policies without altering MongoDB source code or your cloud provider’s managed service.
-
-This makes mongo-adapter ideal for scenarios requiring flexible traffic management, security, and observability for MongoDB, with minimal operational risk and maximum deployment flexibility.
-
-## Architecture
-
-Normal:
-
-![Normal Architecture](architecture/normal.drawio.png)
-
-Cross Region(2 regions):
-
-![Cross Region Architecture](architecture/cross-region.drawio.png)
-
-The same principle applies to three or more regions. The deployment of MongoDB servers can be adjusted to a 1-1-1, 2-2-1, or any other configuration suitable for multi-region setups.
-
-## ✅ Verified Frameworks
-
-The following frameworks have been tested and verified for compatibility:
-
-- **[Skynet](https://github.com/cloudwu/skynet)**
-- **[mgo](https://github.com/go-mgo/mgo)**
-
-**Verification details:**  
-
-Unit tests are used for verification. With the `mongo-adapter`, these frameworks can connect to MongoDB Atlas ([https://cloud.mongodb.com/](https://cloud.mongodb.com/)) running MongoDB 7.0 and 8.0.  
-
-## Scenarios
-
-- [x] Solving application-side lack of TLS support, e.g., enabling Atlas usage for clients that do not support TLS
-- [x] Bridging old or unofficial drivers to connect with newer versions of MongoDB (cross-version compatibility)
-- [ ] Cross-database support, e.g., executing SQL statements to operate on MongoDB
-- [ ] UDP and WebSocket protocol support, enabling direct MongoDB access in weak network or browser-based scenarios
-- [x] Cross-region and multi-availability-zone high availability deployment, supporting pseudo-multi-region read/write
-- [ ] Migration and synchronization: enable zero-downtime migrations with dual/multi-write strategies via proxy
-- [ ] Audit logging, rate limiting, and tracing (tracespan)
-
-## Getting Started
-
-### 1. Clone the repo
+With Go 1.24+ and a MongoDB server on port 27017, run the adapter on a different port.
 
 ```sh
-git clone https://github.com/finishy1995/mongo-adapter.git
-cd mongo-adapter
+go build -o mongo-adapter .
+./mongo-adapter -uri='mongodb://127.0.0.1:27017' \
+  -listen=127.0.0.1:37017 -expose=127.0.0.1:37017
 ```
 
-### 2. Build
+Connect clients to `mongodb://127.0.0.1:37017/?directConnection=true`. Keep the listener private. Clients share the upstream identity and the adapter does not authenticate them.
+
+| Flag | Default | Purpose |
+| --- | --- | --- |
+| `-uri` | Required | Upstream MongoDB URI |
+| `-listen` | `0.0.0.0:27017` | TCP bind address |
+| `-expose` | `127.0.0.1:27017` | Address clients receive during discovery |
+| `-loglevel` | `INFO` | `DEBUG`, `INFO`, `WARN`, `ERROR` |
+| `-plugins` | Off | `status`, `tps`, or `status,tps` |
+
+Metrics log at INFO once per active second. `status` reports request count, success rate and latency. `tps` counts successful `find`, `insert`, `update` and `delete` commands.
+
+## Compatibility and tests
+
+Supports `OP_QUERY` commands on `<db>.$cmd` and `OP_MSG` with one kind 0 document. Document sequences, checksums, compression and client transactions are unsupported. The legacy `getnonce` reply is for compatibility only.
 
 ```sh
-go build -o mongo-adapter main.go
+go test -race -cover ./...
+go vet ./...
 ```
 
-### 3. Run
+Tests use a mock upstream. On Unix, the official Go driver and mgo also exercise the proxy over loopback TCP. No running MongoDB or Atlas account is required.
 
-```sh
-./mongo-adapter \
-  -loglevel=DEBUG \
-  -uri="mongodb://user:pass@your-mongodb-host:27017/db" \
-  -listen="0.0.0.0:27017"
-```
-
-**Command line options:**
-
-- `-loglevel` — Log level (`DEBUG`, `INFO`, `WARN`, `ERROR`). Default: `INFO`
-- `-uri` — MongoDB connection URI (**required**)
-- `-listen` — Local listen address. Default: `0.0.0.0:27017`
-- `-expose` — Expose address, for compass or other tools to discovery. Default: `127.0.0.1:27017`
-
-### 4. Connect
-
-Point your MongoDB client/tool at your `mongo-adapter` listen address.
-
-## Known Issues
-
-- [x] **First connection timeout when debug is off (mgo compatibility) - 1:**  
-      Previously, when using the `mongo-adapter` as a mock server for [mgo](https://github.com/go-mgo/mgo), the first client connection would always experience an `i/o timeout` if `mgo.SetDebug(true)` was **not** set.  
-      **Status:** *Resolved* — The issue was fixed by correctly handling message boundaries and packet framing in the network layer.
-
-## License
-
-Apache 2.0
+[Deployment diagram](architecture/normal.drawio.png) · [Cross-region diagram](architecture/cross-region.drawio.png) · Apache 2.0

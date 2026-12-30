@@ -118,6 +118,8 @@ func TestInvalidFrames(t *testing.T) {
 		"zero document size":   frame(OP_MSG, msgBody([]byte{0, 0, 0, 0})),
 		"document overrun":     frame(OP_MSG, msgBody(ping[:len(ping)-1])),
 		"short query flags":    frame(OP_QUERY, []byte{0}),
+		"collection query":     frame(OP_QUERY, queryBody("db.collection", ping)),
+		"missing database":     frame(OP_QUERY, queryBody(".$cmd", ping)),
 		"missing terminator":   frame(OP_QUERY, []byte{0, 0, 0, 0, 'd', 'b'}),
 		"missing skip":         frame(OP_QUERY, queryBody("db.$cmd", nil)[:12]),
 		"missing return":       frame(OP_QUERY, queryBody("db.$cmd", nil)[:16]),
@@ -189,6 +191,7 @@ func FuzzDecodeCommand(f *testing.F) {
 	ping := document(f, bson.D{{Key: "ping", Value: 1}})
 	f.Add(false, msgBody(ping))
 	f.Add(true, queryBody("db.$cmd", ping))
+	f.Add(true, queryBody("db.$cmd", bytes.Repeat(ping, 2)))
 	f.Add(false, make([]byte, 4))
 	f.Fuzz(func(t *testing.T, legacy bool, body []byte) {
 		op := OP_MSG

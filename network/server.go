@@ -19,14 +19,18 @@ type Server struct {
 	protocolServer *protocol.Server
 }
 
-func NewServerAndMustStart(address string, protocol *protocol.Server) {
-	s := &Server{
-		address:        address,
-		protocolServer: protocol,
-	}
-	if err := gnet.Run(s, "tcp://"+address, gnet.WithLogLevel(logging.ErrorLevel)); err != nil {
+func NewServerAndMustStart(address string, server *protocol.Server) {
+	if err := ListenAndServe(address, server); err != nil {
 		panic(err)
 	}
+}
+
+func ListenAndServe(address string, server *protocol.Server) error {
+	s := &Server{
+		address:        address,
+		protocolServer: server,
+	}
+	return gnet.Run(s, "tcp://"+address, gnet.WithLogLevel(logging.ErrorLevel))
 }
 
 func (s *Server) OnBoot(eng gnet.Engine) (action gnet.Action) {
@@ -45,12 +49,9 @@ func (s *Server) OnOpen(c gnet.Conn) (out []byte, action gnet.Action) {
 }
 
 func (s *Server) OnClose(c gnet.Conn, err error) (action gnet.Action) {
-	if err != nil {
-		// 忽略EOF错误，视为正常断开连接
-		if !errors.Is(err, io.EOF) {
-			log.Errorf("Client disconnected with error: %v, addr: %s", err, c.RemoteAddr())
-			return
-		}
+	if err != nil && !errors.Is(err, io.EOF) {
+		log.Errorf("Client disconnected with error: %v, addr: %s", err, c.RemoteAddr())
+		return
 	}
 	log.Infof("Client disconnected, addr: %s", c.RemoteAddr())
 	return

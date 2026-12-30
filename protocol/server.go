@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"time"
 
 	"finishy1995/mongo-adapter/library/log"
 
@@ -18,14 +19,26 @@ type Conn interface {
 	io.Writer
 }
 
-type Server struct{}
+type Server struct {
+	hooks []Hook
+}
 
-func NewServer() *Server {
-	return &Server{}
+func NewServer(hooks ...Hook) *Server {
+	return &Server{hooks: hooks}
 }
 
 // OnMessage handles exactly one frame. A false result closes this connection.
 func (s *Server) OnMessage(conn Conn, buf []byte) bool {
+	var event RequestEvent
+	if len(s.hooks) > 0 {
+		start := time.Now()
+		defer func() {
+			event.Duration = time.Since(start)
+			for _, hook := range s.hooks {
+				runHook(hook, event)
+			}
+		}()
+	}
 	var header MsgHeader
 	if _, err := binary.Decode(buf, binary.LittleEndian, &header); err != nil ||
 		int(header.MessageLength) != len(buf) || len(buf) > MaxMessageSize {
@@ -38,9 +51,14 @@ func (s *Server) OnMessage(conn Conn, buf []byte) bool {
 		log.Errorf("Invalid request %d: %v", header.RequestID, err)
 		return false
 	}
-	log.Debugf("Request %d, opcode %d, command %s", header.RequestID, header.OpCode, cmd[0].Key)
+	event.Command = cmd[0].Key
+	log.Debugf("Request %d, opcode %d, command %s", header.RequestID, header.OpCode, event.Command)
 	result := messageHandle(cmd)
-	return noReply || s.sendResponse(conn, header.RequestID, header.OpCode, result)
+	sent := noReply || s.sendResponse(conn, header.RequestID, header.OpCode, result)
+	if len(s.hooks) != 0 {
+		event.Success = sent && commandSucceeded(result)
+	}
+	return sent
 }
 
 func decodeCommand(op int32, body []byte) (bson.D, bool, error) {
