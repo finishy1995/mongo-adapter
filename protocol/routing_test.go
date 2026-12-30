@@ -88,3 +88,30 @@ func TestRouteOldQueryAndKill(t *testing.T) {
 		}
 	}
 }
+
+func TestCutoverCommandGuards(t *testing.T) {
+	for _, d := range []bson.D{
+		{{Key: "insert", Value: "items"}, {Key: "txnNumber", Value: int64(3)}},
+		{{Key: "find", Value: "items"}, {Key: "autocommit", Value: false}},
+		{{Key: "commitTransaction", Value: 1}},
+		{{Key: "saslStart", Value: 1}},
+		{{Key: "hello", Value: 1}, {Key: "speculativeAuthenticate", Value: bson.M{}}},
+	} {
+		for _, f := range [][]byte{
+			frame(OP_MSG, msgBody(document(t, d))),
+			frame(OP_QUERY, queryBody("admin.$cmd", document(t, d))),
+		} {
+			if CutoverSafe(f) {
+				t.Fatalf("admitted %s", d[0].Key)
+			}
+			reply := NewServer().CommandFailure(f, d[0].Key, 20, "unsupported").PrimaryReply()
+			if binary.LittleEndian.Uint32(reply[8:]) != 123 || ReplyDocument(reply, false).Lookup("code").Int32() != 20 {
+				t.Fatal("uncorrelated refusal")
+			}
+		}
+	}
+	valid := bson.D{{Key: "insert", Value: "items"}, {Key: "documents", Value: bson.A{bson.M{"txnNumber": 3}}}}
+	if !CutoverSafe(frame(OP_MSG, msgBody(document(t, valid)))) || CutoverSafe(nil) || CutoverSafe(frame(OP_MSG, []byte{1, 0, 0, 0})) {
+		t.Fatal("incorrect guard on business fields or malformed input")
+	}
+}

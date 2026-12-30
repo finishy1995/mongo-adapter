@@ -22,16 +22,16 @@ func TestReplicaSourceConfig(t *testing.T) {
 	}
 	cfg := parse("mongodb://B:27018,a,b:27018/?replicaSet=old&directConnection=false")
 	if cfg.setName != "old" || !slices.Equal(cfg.seeds, []string{"a:27017", "b:27018"}) || cfg.expose != cfg.listen ||
-		cfg.mirror.Primary != "mongodb://a:27017,b:27018/?replicaSet=old" {
-		t.Fatal("replica set, exposure or oplog identity mismatch")
+		cfg.primary != "mongodb://a:27017,b:27018/?replicaSet=old" {
+		t.Fatal("replica set, exposure or forward address mismatch")
 	}
 	reordered := parse("mongodb://a:27017,b:27018/?replicaSet=old", "-expose=proxy:47017")
-	if cfg.mirror.Primary != reordered.mirror.Primary || reordered.expose != "proxy:47017" || reordered.allowMember("proxy:47017") {
+	if cfg.primary != reordered.primary || reordered.expose != "proxy:47017" || reordered.allowMember("proxy:47017") {
 		t.Fatal("seed order or exposure changed the identity")
 	}
-	if cfg.mirror.Primary == parse("mongodb://a,b:27018/?replicaSet=other").mirror.Primary ||
-		cfg.mirror.Primary == parse("mongodb://a/?replicaSet=old").mirror.Primary {
-		t.Fatal("set name and seeds must both belong to oplog identity")
+	if cfg.primary == parse("mongodb://a,b:27018/?replicaSet=other").primary ||
+		cfg.primary == parse("mongodb://a/?replicaSet=old").primary {
+		t.Fatal("set name and seeds must both belong to forward address")
 	}
 	if !cfg.allowMember("new-member:27017") || cfg.allowMember("localhost:37017") || cfg.allowMember("OTHER.:21017") {
 		t.Fatal("incorrect discovery exclusions")

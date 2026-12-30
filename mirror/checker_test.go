@@ -198,3 +198,19 @@ func TestNoReadReplayStillFencesMutatingPipelines(t *testing.T) {
 		t.Fatal(st)
 	}
 }
+
+func TestObserverWithoutReplay(t *testing.T) {
+	o := NewObserver()
+	f := msg(1, riskyRead(), false)
+	o.Observe("find", f)
+	clear(f)
+	o.Close()
+	findings := o.Findings()
+	if len(findings) != 2 || o.c.db != nil || o.c.stats().Unflushed != 0 {
+		t.Fatal(findings)
+	}
+	data, err := json.Marshal(findings)
+	if err != nil || bytes.Contains(data, []byte("sensitive-value")) {
+		t.Fatal("observer retained query data")
+	}
+}

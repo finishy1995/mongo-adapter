@@ -2,15 +2,17 @@ package main
 
 import (
 	"cmp"
-	"crypto/sha256"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+
+	"finishy1995/mongo-adapter/routing"
 
 	"gopkg.in/yaml.v3"
 )
@@ -20,28 +22,26 @@ const (
 	modeParse   = "parse"
 )
 
-// URI stays private even when the resolved routing plan is shown in /status.
-type targetConfig struct {
-	URI         string `json:"-"`
-	Mode        string `json:"mode"`
-	Priority    int    `json:"priority"`
-	ReadPercent int    `json:"read_percent"`
-	Effective   int    `json:"effective_read_percent"`
-}
+type targetConfig = routing.Route
+
+var validName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$`)
 
 // Allocate percentage points in priority order. Ties retain file order.
 // Unclaimed reads stay with the primary, including when all shares are omitted.
-func allocateReads(targets []targetConfig) {
+func allocateReads(targets []targetConfig, writer string) {
 	slices.SortStableFunc(targets, func(a, b targetConfig) int {
 		return cmp.Compare(b.Priority, a.Priority)
 	})
-	remaining := 100
+	remaining, owner := 100, 0
 	for i := range targets {
 		t := &targets[i]
+		if writer != "" && t.Name == writer {
+			owner = i
+		}
 		t.Effective = min(t.ReadPercent, remaining)
 		remaining -= t.Effective
 	}
-	targets[0].Effective += remaining
+	targets[owner].Effective += remaining
 }
 
 func parseTargets(node yaml.Node) ([]targetConfig, error) {
@@ -57,6 +57,11 @@ func parseTargets(node yaml.Node) ([]targetConfig, error) {
 				return nil, fmt.Errorf("targets[%d]: expected scalar settings", i)
 			}
 			switch name {
+			case "name":
+				if !validName.MatchString(value.Value) {
+					return nil, fmt.Errorf("targets[%d]: invalid name", i)
+				}
+				t.Name = value.Value
 			case "uri":
 				t.URI = value.Value
 			case "mode":
@@ -74,7 +79,7 @@ func parseTargets(node yaml.Node) ([]targetConfig, error) {
 				}
 				t.ReadPercent = n
 			default:
-				return nil, fmt.Errorf("targets[%d]: unknown setting, use uri, mode, priority or read-percent", i)
+				return nil, fmt.Errorf("targets[%d]: unknown setting, use name, uri, mode, priority or read-percent", i)
 			}
 		}
 		if strings.TrimSpace(t.URI) == "" || (t.Mode != modeForward && t.Mode != modeParse) {
@@ -121,7 +126,8 @@ func applyFile(flags *flag.FlagSet, path string) ([]targetConfig, error) {
 }
 
 // Normalize both configuration formats before selecting the serving path.
-// A raw socket carries one client's authentication. Only the primary can own it.
+// Fixed raw authentication stays on the writer. Reloadable listeners use
+// independent, trusted connections for every raw target.
 func (cfg *config) resolveTargets(explicit map[string]bool, split string) error {
 	if cfg.targets == nil {
 		if cfg.uri == "" {
@@ -141,49 +147,78 @@ func (cfg *config) resolveTargets(explicit map[string]bool, split string) error 
 	} else if explicit["uri"] || explicit["mirror-uri"] || explicit["read-split"] {
 		return errors.New("YAML targets cannot be combined with uri, mirror-uri or read-split")
 	}
-	allocateReads(cfg.targets)
-	first := cfg.targets[0]
-	cfg.uri = first.URI
-	if len(cfg.targets) > 1 {
-		cfg.mirrorURI = cfg.targets[1].URI
-		cfg.mirror.TargetReadPercent = cfg.targets[1].Effective
+	if len(cfg.targets) > 256 {
+		return errors.New("at most 256 targets are supported")
 	}
-	if cfg.mirror.CompareReads && (len(cfg.targets) == 1 || first.Effective != 100) {
-		return errors.New("-mirror-compare-reads requires mirrors and 100% primary reads")
-	}
-	for _, t := range cfg.targets[1:] {
-		if t.Mode != modeParse {
-			return errors.New("only the highest-priority target can use forward mode, all sync targets must use parse")
+	names := map[string]bool{}
+	for i := range cfg.targets {
+		t := &cfg.targets[i]
+		if t.Name == "" {
+			t.Name = fmt.Sprintf("target-%d", i+1)
 		}
+		if names[t.Name] {
+			return errors.New("duplicate target name")
+		}
+		names[t.Name] = true
 	}
-	if first.Mode == modeForward {
-		var err error
-		cfg.sourceConfig, err = parseSource(first.URI, "", cfg.listen)
+	allocateReads(cfg.targets, cfg.writer)
+	first := cfg.targets[0]
+	if cfg.writer == "" {
+		cfg.writer = first.Name
+	}
+	if !names[cfg.writer] {
+		return errors.New("write-target must identify a configured target")
+	}
+	cfg.uri = first.URI
+	cfg.sources = make(map[string]sourceConfig)
+	cfg.listener = cfg.listen
+	if !explicit["expose"] && cfg.tokenFile != "" {
+		cfg.expose = defaultExposure(cfg.listen)
+	}
+	for _, t := range cfg.targets {
+		if t.Mode != modeForward {
+			continue
+		}
+		if len(cfg.sources) > 0 {
+			return errors.New("only one forward target is allowed")
+		}
+		if t.Name != cfg.writer && cfg.tokenFile == "" {
+			return errors.New("a non-writer forward target requires a trusted reloadable listener")
+		}
+		src, err := parseSource(t.URI, "", cfg.listen)
 		if err != nil {
 			return err
 		}
-		for _, t := range cfg.targets[1:] {
-			if err := cfg.excludeTarget(t.URI); err != nil {
-				return err
+		for _, other := range cfg.targets {
+			if other.Name != t.Name {
+				if err := src.excludeTarget(other.URI); err != nil {
+					return err
+				}
 			}
 		}
-		if cfg.setName != "" {
+		if src.setName != "" {
 			if !explicit["expose"] {
 				cfg.expose = defaultExposure(cfg.listen)
 			}
-			if err := cfg.setExposure(cfg.expose); err != nil {
+			if err := src.setExposure(cfg.expose); err != nil {
 				return err
 			}
 		}
-		cfg.mirror.Primary = cfg.primary
-	} else if len(cfg.targets) > 1 || !explicit["uri"] {
-		cfg.listener = cfg.listen
+		cfg.sources[t.Name] = src
+		if t.Name == cfg.writer {
+			cfg.sourceConfig = src
+		}
+	}
+	if len(cfg.sources) == 0 && (len(cfg.targets) > 1 || !explicit["uri"]) {
 		for _, t := range cfg.targets {
 			if err := cfg.excludeTarget(t.URI); err != nil {
 				return err
 			}
 		}
-		cfg.mirror.Primary = fmt.Sprintf("parse:%x", sha256.Sum256([]byte(first.URI)))
 	}
 	return nil
+}
+
+func (cfg config) selection() routing.Selection {
+	return routing.Selection{Writer: cfg.writer, Routes: cfg.targets, Delay: cfg.switchDelay}
 }

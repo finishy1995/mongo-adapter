@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"strings"
+	"time"
 
 	"go.mongodb.org/mongo-driver/bson"
 )
@@ -179,31 +180,22 @@ func (c *RoutedCommand) SplitKills(frame []byte, target func(int64) bool) bool {
 		for rest := frame[24:]; len(rest) > 0; rest = rest[8:] {
 			add(int64(binary.LittleEndian.Uint64(rest)))
 		}
-		if len(legacy) > 0 && len(c.KillIDs) > 0 {
-			out := bytes.Clone(frame[:24])
-			for _, id := range legacy {
-				out = binary.LittleEndian.AppendUint64(out, uint64(id))
-			}
-			binary.LittleEndian.PutUint32(out[20:], uint32(len(legacy)))
-			binary.LittleEndian.PutUint32(out, uint32(len(out)))
-			c.LegacyKill = out
-		}
-		return len(c.KillIDs) > 0
-	}
-	a, ok := c.BSON.Lookup("cursors").ArrayOK()
-	if !ok {
-		return false
-	}
-	values, err := a.Values()
-	if err != nil {
-		return false
-	}
-	for _, v := range values {
-		id, ok := v.Int64OK()
+	} else {
+		a, ok := c.BSON.Lookup("cursors").ArrayOK()
 		if !ok {
 			return false
 		}
-		add(id)
+		values, err := a.Values()
+		if err != nil {
+			return false
+		}
+		for _, v := range values {
+			id, ok := v.Int64OK()
+			if !ok {
+				return false
+			}
+			add(id)
+		}
 	}
 	if len(c.KillIDs) == 0 {
 		return false
@@ -211,30 +203,49 @@ func (c *RoutedCommand) SplitKills(frame []byte, target func(int64) bool) bool {
 	if len(legacy) == 0 {
 		return true
 	}
+	c.LegacyKill = c.KillRequest(frame, legacy)
+	return c.LegacyKill != nil
+}
+
+// KillRequest restricts a validated kill to one owner's native IDs, retaining
+// its original opcode, correlation ID, field order and session.
+func (c RoutedCommand) KillRequest(frame []byte, ids []int64) []byte {
+	if len(frame) < 24 {
+		return nil
+	}
+	if c.Op == OP_KILL_CURSORS {
+		out := bytes.Clone(frame[:24])
+		for _, id := range ids {
+			out = binary.LittleEndian.AppendUint64(out, uint64(id))
+		}
+		binary.LittleEndian.PutUint32(out[20:], uint32(len(ids)))
+		binary.LittleEndian.PutUint32(out, uint32(len(out)))
+		return out
+	}
 	e, err := readEnvelope(c.Op, frame[HeaderSize:])
 	if err != nil {
-		return false
+		return nil
 	}
 	var d bson.D
 	if bson.Unmarshal(e.body, &d) != nil {
-		return false
+		return nil
 	}
 	for i := range d {
 		if d[i].Key == "cursors" {
-			d[i].Value = legacy
+			d[i].Value = ids
 		}
 	}
 	b, err := bson.Marshal(d)
 	if err != nil {
-		return false
+		return nil
 	}
 	start := len(frame) - len(e.body)
 	if !bytes.Equal(frame[start:], e.body) {
-		return false
+		return nil
 	}
-	c.LegacyKill = append(bytes.Clone(frame[:start]), b...)
-	binary.LittleEndian.PutUint32(c.LegacyKill, uint32(len(c.LegacyKill)))
-	return true
+	out := append(bytes.Clone(frame[:start]), b...)
+	binary.LittleEndian.PutUint32(out, uint32(len(out)))
+	return out
 }
 
 func MergeKills(legacy, target []byte) []byte {
@@ -273,4 +284,41 @@ func MergeKills(legacy, target []byte) []byte {
 	out := append(bytes.Clone(legacy[:len(legacy)-len(base)]), raw...)
 	binary.LittleEndian.PutUint32(out, uint32(len(out)))
 	return out
+}
+
+// CutoverSafe excludes operations whose transaction or authentication state
+// cannot be transferred to another deployment. The writer gate treats every
+// unclassified command as a potential mutation.
+func CutoverSafe(frame []byte) bool {
+	if len(frame) < HeaderSize+4 {
+		return false
+	}
+	op := int32(binary.LittleEndian.Uint32(frame[12:]))
+	if op == OP_KILL_CURSORS {
+		return true
+	}
+	e, err := readEnvelope(op, frame[HeaderSize:])
+	if err != nil {
+		return false
+	}
+	if len(e.body) == 0 {
+		return true
+	}
+	for _, key := range []string{"autocommit", "startTransaction", "txnNumber", "saslStart", "saslContinue", "authenticate", "speculativeAuthenticate", "commitTransaction", "abortTransaction"} {
+		if e.body.Lookup(key).Type != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// CommandFailure is a local refusal before any upstream dispatch.
+func (s *Server) CommandFailure(frame []byte, name string, code int32, message string) Response {
+	if NoReply(frame) || len(frame) < HeaderSize {
+		return Response{}
+	}
+	id := int32(binary.LittleEndian.Uint32(frame[4:]))
+	op := int32(binary.LittleEndian.Uint32(frame[12:]))
+	doc := encodeReply(bson.M{"ok": 0, "code": code, "errmsg": message})
+	return s.WireResponse(name, time.Now(), responseFrame(id, op, doc), false)
 }

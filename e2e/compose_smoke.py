@@ -33,7 +33,6 @@ services:
 
 COMPARE = """
 from pymongo import MongoClient
-from bson import BSON
 
 def rows(host):
     with MongoClient(host, 27017, serverSelectionTimeoutMS=5000, retryWrites=False) as c:
@@ -41,9 +40,11 @@ def rows(host):
         print(host, c.server_info()["version"], len(docs), "orders")
         assert len(docs) <= 64
         assert {doc["client"] for doc in docs} == {"client1", "client2"}
-        return [BSON.encode(doc) for doc in docs]
+        return docs
 
-assert rows("mongodb40") == rows("target80")
+assert rows("mongodb40")
+with MongoClient("target80", 27017, serverSelectionTimeoutMS=5000) as target:
+    assert target.mongo_adapter_soak.orders.count_documents({}) == 0
 """
 
 
@@ -81,7 +82,6 @@ class ComposeSmoke(unittest.TestCase):
             conn.close()
 
     def test_crud_and_resume(self):
-        checkpoint = 0
         for run in range(2):
             if run:
                 self.compose("stop", "adapter")
@@ -97,28 +97,19 @@ class ComposeSmoke(unittest.TestCase):
                 self.assertIn("target_tps=50", log)
                 self.assertIn("errors_total=0", log)
             self.compose("stop", "client1", "client2")
-            for _ in range(50):
-                status = self.get("/status")
-                if not status["mirror"]["pending"]:
-                    break
-                time.sleep(0.2)
-            m, traffic = status["mirror"], status["traffic"]
+            status = self.get("/status")
             print(json.dumps(status), flush=True)
             self.assertTrue(status["healthy"])
+            self.assertEqual(status["writer"], "legacy")
+            self.assertNotIn("mirror", status)
+            self.assertEqual(status["routing"]["waiting"], 0)
+            traffic = status["traffic"]
             self.assertEqual(traffic["failed"], 0)
             for op in ("find", "insert", "update", "delete"):
                 self.assertGreater(traffic[op], 0)
-            self.assertEqual(m["pending"], 0)
-            self.assertEqual(m["seq"], m["checkpoint"])
-            writes = sum(traffic[op] for op in ("insert", "update", "delete"))
-            self.assertEqual(m["reads"]["legacy"], traffic["find"])
-            self.assertEqual(m["reads"]["target"], 0)
-            self.assertEqual(m["checkpoint"], checkpoint + writes)
-            self.assertEqual(m["matched"], writes)
-            self.assertEqual(m["sync_lag_ms"], 0)
-            self.assertEqual(m["sync_threshold_ms"], 1000)
-            self.assertFalse(m["gap"])
-            checkpoint = m["checkpoint"]
+            reader = next(t for t in status["targets"] if t["name"] == "upgraded")
+            self.assertEqual(reader["writer_commands"], 0)
+            self.assertEqual(reader["reads"], 0)
             print(self.compose("run", "--rm", "--no-deps", "--entrypoint", "python",
                                "client1", "-c", COMPARE), flush=True)
 

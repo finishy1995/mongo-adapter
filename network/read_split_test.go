@@ -60,7 +60,15 @@ func newReadNode(t *testing.T, wire, n int, answer func(string, bson.Raw) bson.M
 					default:
 						node.calls.Add(1)
 						if node.answer != nil {
-							if v := node.answer(name, protocol.ReplyDocument(req, false)); v != nil {
+							// Real clients can encode write arrays in kind-1 OP_MSG sections.
+							// The forwarded wire is unchanged, unlike a translated command.
+							body := protocol.ReplyDocument(req, false)
+							if name == "insert" && body.Lookup("documents").Type == 0 {
+								if cmd, ok := protocol.InspectCommand(req); ok {
+									body = cmd.BSON
+								}
+							}
+							if v := node.answer(name, body); v != nil {
 								doc = v
 							}
 						}

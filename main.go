@@ -8,53 +8,49 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
 	"finishy1995/mongo-adapter/library/log"
-	"finishy1995/mongo-adapter/mirror"
 	"finishy1995/mongo-adapter/network"
 	"finishy1995/mongo-adapter/plugins"
 	"finishy1995/mongo-adapter/protocol"
 )
 
 type config struct {
-	uri, listen, expose, logLevel string
-	httpListen                    string
-	relayIdleWake                 time.Duration
-	metrics                       *plugins.Metrics
-	mirrorURI                     string
+	uri, listen, expose, logLevel           string
+	httpListen, tokenFile, pluginNames      string
+	writer, mirrorURI                       string
+	args                                    []string
+	switchDelay, relayIdleWake, readTimeout time.Duration
+	metrics                                 *plugins.Metrics
 	sourceConfig
+	sources map[string]sourceConfig
 	targets []targetConfig
-	mirror  mirror.Config
 }
 
 func parseConfig(args []string, stderr io.Writer) (config, error) {
 	var cfg config
+	cfg.args = slices.Clone(args)
 	flags := flag.NewFlagSet("mongo-adapter", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
-	path := flags.String("config", "", "YAML file with targets (mode, uri, priority, read-percent) and optional flag settings")
-	flags.StringVar(&cfg.httpListen, "http-listen", "", "private HTTP address for GET /health and /status (off by default)")
+	path := flags.String("config", "", "YAML file with targets (name, mode, uri, priority, read-percent) and optional flag settings")
+	flags.StringVar(&cfg.httpListen, "http-listen", "", "private status listener, also POST /reload if a token file is set")
 	flags.StringVar(&cfg.uri, "uri", "", "upstream MongoDB URI (required without YAML targets)")
 	flags.StringVar(&cfg.listen, "listen", "0.0.0.0:27017", "local listen address")
 	flags.StringVar(&cfg.expose, "expose", "127.0.0.1:27017", "address advertised to clients")
 	flags.StringVar(&cfg.logLevel, "loglevel", "INFO", "DEBUG, INFO, WARN, ERROR")
-	flags.StringVar(&cfg.mirrorURI, "mirror-uri", "", "independent target MongoDB URI (enables raw primary relay)")
-	split := flags.String("read-split", "100:0", "legacy:target read percentages, e.g. 30:70 (target reads share the mirror identity, trusted clients only)")
-	flags.BoolVar(&cfg.mirror.CompareReads, "mirror-compare-reads", false, "also replay legacy reads for result comparison (requires 100:0)")
-	flags.DurationVar(&cfg.relayIdleWake, "relay-idle-wake", 0, "local idle event loop wake interval in either mode (0 disables, consumes extra CPU)")
-	flags.StringVar(&cfg.mirror.OplogDir, "mirror-oplog", ".mongo-adapter", "durable oplog directory for this primary and target")
-	flags.IntVar(&cfg.mirror.Capacity, "mirror-queue", 4096, "maximum outstanding mirror operations")
-	flags.Int64Var(&cfg.mirror.MaxBytes, "mirror-bytes", 128<<20, "maximum retained mirror frame bytes")
-	flags.DurationVar(&cfg.mirror.FlushInterval, "mirror-flush-interval", mirror.DefaultFlushInterval, "maximum collection time for one asynchronous journal batch")
-	flags.IntVar(&cfg.mirror.FlushRecords, "mirror-flush-records", mirror.DefaultFlushRecords, "flush the journal after this many request or reply records")
-	flags.Int64Var(&cfg.mirror.FlushBytes, "mirror-flush-bytes", mirror.DefaultFlushBytes, "flush the journal when buffered record bytes reach this threshold")
-	flags.DurationVar(&cfg.mirror.Timeout, "mirror-timeout", 10*time.Second, "target timeout per attempt")
-	flags.DurationVar(&cfg.mirror.Lag, "mirror-lag", 0, "minimum sync lag before adding 1s for a read recheck")
-	flags.IntVar(&cfg.mirror.Retries, "mirror-retries", 2, "extra attempts for reads and writes not yet sent")
-	names := flags.String("plugins", "", "comma-separated metrics: status,tps")
+	flags.StringVar(&cfg.mirrorURI, "mirror-uri", "", "legacy secondary read URI, never receives mirrored writes")
+	split := flags.String("read-split", "100:0", "legacy read percentages, e.g. 30:70")
+	flags.StringVar(&cfg.writer, "write-target", "", "writer name (default highest priority)")
+	flags.StringVar(&cfg.tokenFile, "reload-token-file", "", "bearer token file to enable POST /reload on a trusted listener")
+	flags.DurationVar(&cfg.switchDelay, "switch-delay", 100*time.Millisecond, "minimum write pause after draining the previous writer")
+	flags.DurationVar(&cfg.readTimeout, "read-timeout", 10*time.Second, "timeout for driver-routed reads")
+	flags.DurationVar(&cfg.relayIdleWake, "relay-idle-wake", 0, "local idle event loop wake interval (0 disables)")
+	flags.StringVar(&cfg.pluginNames, "plugins", "", "comma-separated metrics: status,tps")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			flags.SetOutput(stderr)
@@ -80,17 +76,13 @@ func parseConfig(args []string, stderr io.Writer) (config, error) {
 	if err := cfg.resolveTargets(explicit, *split); err != nil {
 		return cfg, err
 	}
-	if len(cfg.targets) > 1 {
-		if cfg.mirror.FlushInterval <= 0 || cfg.mirror.FlushRecords <= 0 || cfg.mirror.FlushBytes <= 0 {
-			return cfg, errors.New("mirror flush interval, record and byte thresholds must be positive")
-		}
-		if cfg.mirror.OplogDir == "" || cfg.mirror.Capacity < 1 || cfg.mirror.Capacity > 1000000 || cfg.mirror.MaxBytes < 1 ||
-			cfg.mirror.Lag < 0 || cfg.mirror.Lag > 24*time.Hour || cfg.mirror.Timeout <= 0 ||
-			cfg.mirror.Retries < 0 || cfg.mirror.Retries > 20 {
-			return cfg, errors.New("invalid mirror limits, lag, timeout or retries")
-		}
+	if cfg.switchDelay < 0 || cfg.switchDelay > time.Hour || cfg.readTimeout <= 0 {
+		return cfg, errors.New("switch-delay must be 0..1h and read-timeout must be positive")
 	}
-	cfg.metrics, err = plugins.New(*names)
+	if cfg.tokenFile != "" && (*path == "" || cfg.httpListen == "" || len(cfg.targets) < 2) {
+		return cfg, errors.New("-reload-token-file requires -config, -http-listen and multiple targets")
+	}
+	cfg.metrics, err = plugins.New(cfg.pluginNames)
 	return cfg, err
 }
 
@@ -121,6 +113,9 @@ func serve(cfg config) error {
 		go cfg.metrics.Run(ctx)
 		hook = cfg.metrics.Observe
 	}
+	if len(cfg.targets) > 1 {
+		return serveRoutes(ctx, cfg, hook)
+	}
 	var rs *network.ReplicaSet
 	var err error
 	if cfg.setName != "" {
@@ -139,26 +134,9 @@ func serve(cfg config) error {
 		previous := protocol.RegisterExposeAddress(cfg.expose)
 		defer protocol.RegisterExposeAddress(previous)
 	}
-	var destinations []mirror.Destination
-	for _, target := range cfg.targets[1:] {
-		destinations = append(destinations, mirror.Destination{URI: target.URI, ReadPercent: target.Effective})
-	}
-	router, err := mirror.ConnectTargets(cfg.mirror, destinations)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		// Let admitted writes finish on normal shutdown before cancellation
-		// could fence an ambiguous mutation on any of the targets.
-		var grace time.Duration
-		if ctx.Err() != nil {
-			grace = 20 * time.Second
-		}
-		router.Close(grace)
-	}()
 	ready := make(chan struct{})
 	if cfg.httpListen != "" {
-		stop, err := startHTTP(ctx, cfg, router, rs, ready)
+		stop, err := startHTTP(ctx, cfg, nil, rs, ready)
 		if err != nil {
 			return err
 		}
@@ -166,14 +144,14 @@ func serve(cfg config) error {
 	}
 	onBoot := func() { close(ready) }
 	if cfg.targets[0].Mode == modeForward {
-		relay := network.Relay{Primary: cfg.primary, ReplicaSet: rs, Expose: cfg.expose, Mirrors: router, Hook: hook, IdleWake: cfg.relayIdleWake}
+		relay := network.Relay{Primary: cfg.primary, ReplicaSet: rs, Expose: cfg.expose, Hook: hook, IdleWake: cfg.relayIdleWake}
 		return relay.ListenAndServeContext(ctx, cfg.listen, onBoot)
 	}
 	var hooks []protocol.Hook
 	if hook != nil {
 		hooks = append(hooks, hook)
 	}
-	target := network.Server{IdleWake: cfg.relayIdleWake, Mirrors: router}
+	target := network.Server{IdleWake: cfg.relayIdleWake}
 	return target.Serve(ctx, cfg.listen, protocol.NewServer(hooks...), onBoot)
 }
 

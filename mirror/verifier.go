@@ -139,7 +139,7 @@ func (v *Verifier) start(exec executeFunc, disconnect func(context.Context) erro
 	v.workers.Go(v.recordLoop)
 	v.workers.Go(v.checker.run)
 	if v.SplitReads() {
-		v.workers.Go(func() { v.reads.maintain(ctx) })
+		v.workers.Go(func() { v.reads.Maintain(ctx) })
 	}
 	v.workers.Go(func() {
 		defer v.disconnectTarget()

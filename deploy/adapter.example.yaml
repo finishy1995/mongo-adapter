@@ -1,28 +1,22 @@
-# Copy to deploy/local/adapter.yaml. Replace the placeholder with the Atlas
-# SRV URI for an isolated 8.0 target. Keep this file out of version control.
-# Larger priorities go first. This soak test requires immediate visibility.
-# For a 70/30 split on trusted clients, set read-percent to 70 and 40.
+# Keep actual credentials in the private mounted file. Use separate deployments.
+# MongoShake or another external tool owns all replication.
 targets:
-  - mode: forward
+  - name: legacy
+    mode: forward
     uri: 'mongodb://mongodb40:27017'
     priority: 100
-    read-percent: 100
-  - mode: parse
+  - name: upgraded
+    mode: parse
     uri: 'REPLACE_WITH_ATLAS_SRV_URI'
     priority: 50
-    read-percent: 0
-mirror-oplog: /var/lib/mongo-adapter
+    # read-percent: 20   # Only after CDC catch-up, on a trusted network.
+write-target: legacy
+switch-delay: 100ms
+# Enable only on a trusted listener with no client-side authentication.
+# Mount a private bearer token file before enabling POST /reload.
+# reload-token-file: /etc/mongo-adapter/reload.token
 listen: '0.0.0.0:27017'
 http-listen: '0.0.0.0:8080'
 plugins: status,tps
 loglevel: INFO
-mirror-queue: 4096
-mirror-bytes: 134217728
-# The first threshold reached triggers a background journal commit.
-mirror-flush-interval: 10ms
-mirror-flush-records: 64
-mirror-flush-bytes: 1048576
-# Optional local wakeups for idle connections. Costs CPU, sends no probes.
-# relay-idle-wake: 250us
-mirror-timeout: 10s
-mirror-retries: 2
+read-timeout: 10s

@@ -4,7 +4,9 @@ package network
 
 import (
 	"context"
+	"encoding/binary"
 	"net"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -17,6 +19,53 @@ import (
 	"go.mongodb.org/mongo-driver/mongo/integration/mtest"
 	"go.mongodb.org/mongo-driver/mongo/options"
 )
+
+// Exercise the retired journal against the existing regression fixtures.
+// The application no longer installs a capture path on parsed connections.
+type replayFixture struct {
+	Mirrors        *mirror.Router
+	protocolServer *protocol.Server
+	writeMu        sync.Mutex
+}
+
+func (s *replayFixture) open(server *protocol.Server, session *protocol.Session) (func(context.Context, []byte) protocol.Response, func()) {
+	streams := s.Mirrors.NewStreams(nil)
+	return func(ctx context.Context, frame []byte) protocol.Response {
+		return s.execute(ctx, server, session, streams, frame)
+	}, streams.Close
+}
+
+func (s *replayFixture) execute(ctx context.Context, server *protocol.Server, session *protocol.Session, streams mirror.Streams, frame []byte) protocol.Response {
+	if s.Mirrors == nil || len(frame) == 0 {
+		return server.Execute(ctx, session, frame)
+	}
+	name, _ := protocol.CommandName(frame)
+	if cmd, ok := s.Mirrors.RouteRead(frame, name); ok {
+		start := time.Now()
+		reply := s.Mirrors.Read(ctx, cmd)
+		return server.RoutedReply(ctx, session, cmd.RoutedCommand, start, reply)
+	}
+	if read, known := protocol.MirrorRead(name); known && !read {
+		s.writeMu.Lock()
+		defer s.writeMu.Unlock()
+		if ctx.Err() != nil {
+			return protocol.Response{}
+		}
+	}
+	id := binary.LittleEndian.Uint32(frame[4:])
+	streams.Forwarded(frame, id, true, name)
+	response := server.Execute(ctx, session, frame)
+	reply := response.PrimaryReply()
+	if len(reply) == 0 {
+		streams.Close()
+	} else {
+		if protocol.IsHandshake(name) {
+			s.Mirrors.ObserveHello(reply)
+		}
+		streams.Forwarded(reply, id, false, "")
+	}
+	return response
+}
 
 func syncTargets(t *testing.T, primary *readNode, dir string, targets ...mirror.Destination) *mirror.Router {
 	t.Helper()
@@ -36,7 +85,7 @@ func destination(node *readNode, percent int) mirror.Destination {
 func routedPrimary(t *testing.T, mode string, primary *readNode, r *mirror.Router, hook protocol.Hook) *testRelay {
 	t.Helper()
 	if mode == "forward" {
-		return startRoutedRelay(t, &Relay{Primary: primary.addr, Mirrors: r, Hook: hook})
+		return startRoutedRelay(t, &Relay{Primary: primary.addr, legacyReplay: r, Hook: hook})
 	}
 	client, err := mongo.Connect(t.Context(), options.Client().SetHosts([]string{primary.addr}).SetDirect(true))
 	if err != nil {
@@ -47,7 +96,7 @@ func routedPrimary(t *testing.T, mode string, primary *readNode, r *mirror.Route
 		protocol.RegisterMongoDB(prev)
 		_ = client.Disconnect(context.Background())
 	})
-	s := &Server{Mirrors: r}
+	s := &Server{Routes: &replayFixture{Mirrors: r}}
 	if hook != nil {
 		s.protocolServer = protocol.NewServer(hook)
 	}
@@ -251,11 +300,11 @@ func TestParsedPrimaryUnknownWrite(t *testing.T) {
 	t.Cleanup(func() { protocol.RegisterMongoDB(prev) })
 	a, b := newReadNode(t, 25, 1, nil), newReadNode(t, 25, 1, nil)
 	router := syncTargets(t, a, t.TempDir(), destination(b, 0))
-	s := Server{Mirrors: router, protocolServer: protocol.NewServer()}
+	s := replayFixture{Mirrors: router, protocolServer: protocol.NewServer()}
 	streams := router.NewStreams(nil)
 	defer streams.Close()
 	frame := splitQuery(t, 5, "insert", bson.E{Key: "documents", Value: bson.A{bson.M{"_id": 1}}})
-	response := s.execute(t.Context(), new(protocol.Session), streams, frame)
+	response := s.execute(t.Context(), s.protocolServer, new(protocol.Session), streams, frame)
 	st := router.Targets()[0].Stats()
 	if response.PrimaryReply() != nil || st.StopReason != "unconfirmed_primary_write" || b.calls.Load() != 0 {
 		t.Fatal("synthetic driver error treated as server rejection", st)

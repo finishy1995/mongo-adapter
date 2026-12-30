@@ -68,21 +68,20 @@ func TestListenErrorStopsStartup(t *testing.T) {
 	}
 }
 
-func TestMirrorFlags(t *testing.T) {
+func TestSingleWriterFlags(t *testing.T) {
 	const uri = "mongodb://127.0.0.1:31017"
 	const shadow = "mongodb://example:secret@127.0.0.1:32017"
 	args := []string{"-uri=" + uri, "-mirror-uri=" + shadow, "-listen=127.0.0.1:0"}
 	defaults, err := parseConfig(args, io.Discard)
-	if err != nil || defaults.mirror.OplogDir != ".mongo-adapter" || defaults.mirror.Primary != defaults.primary || defaults.relayIdleWake != 0 ||
-		defaults.mirror.FlushInterval != 10*time.Millisecond || defaults.mirror.FlushRecords != 64 || defaults.mirror.FlushBytes != 1<<20 {
-		t.Fatalf("invalid oplog defaults: %v", err)
+	if err != nil || defaults.writer != "target-1" || defaults.relayIdleWake != 0 || defaults.switchDelay != 100*time.Millisecond {
+		t.Fatalf("incorrect route defaults: %v", err)
 	}
-	cfg, err := parseConfig(append(args, "-mirror-oplog=log-dir", "-mirror-lag=3s", "-mirror-timeout=5s", "-mirror-retries=0", "-mirror-queue=24", "-mirror-bytes=4096"), io.Discard)
-	if err != nil || cfg.primary != "127.0.0.1:31017" || cfg.mirrorURI != shadow || cfg.mirror.Lag.String() != "3s" ||
-		cfg.mirror.OplogDir != "log-dir" || cfg.mirror.Timeout.String() != "5s" || cfg.mirror.Retries != 0 || cfg.mirror.Capacity != 24 || cfg.mirror.MaxBytes != 4096 {
-		t.Fatalf("incorrect mirror configuration: %v", err)
+	cfg, err := parseConfig(append(args, "-read-timeout=5s", "-switch-delay=230ms"), io.Discard)
+	if err != nil || cfg.primary != "127.0.0.1:31017" || cfg.mirrorURI != shadow || cfg.readTimeout != 5*time.Second || cfg.switchDelay != 230*time.Millisecond {
+		t.Fatalf("incorrect target configuration: %v", err)
 	}
 	for _, arg := range []string{
+		"-switch-delay=-1ms", "-read-timeout=0", "-write-target=unknown", "-reload-token-file=path", "-mirror-queue=30",
 		"-uri=mongodb://example:secret@host", "-uri=mongodb://host/?tls=true", "-uri=mongodb://a,b", "-uri=mongodb://host:65539",
 		"-mirror-uri=mongodb://localhost:31017", "-mirror-uri=mongodb://host:30000,127.0.0.1:31017",
 		"-mirror-uri=bad://example:secret@host", "-mirror-queue=0", "-mirror-bytes=-1", "-mirror-retries=-1",
@@ -105,28 +104,19 @@ func TestMountedConfig(t *testing.T) {
 mirror-uri: 'mongodb+srv://test:S%23ecret@cluster.invalid/?retryWrites=true&w=majority'
 http-listen: 127.0.0.1:8080
 plugins: status,tps
-mirror-queue: 38
-mirror-bytes: 123456
-mirror-flush-interval: 50ms
-mirror-flush-records: 15
-mirror-flush-bytes: 4567
+switch-delay: 200ms
+read-timeout: 3s
 relay-idle-wake: 250us
-mirror-lag: 200ms
-mirror-timeout: 3s
-mirror-retries: 0
-mirror-oplog: /var/lib/mongo-adapter
 `
 	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
 		t.Fatal(err)
 	}
-	cfg, err := parseConfig([]string{"-mirror-queue=24", "-config", path, "-mirror-timeout=6s", "-mirror-flush-records=12"}, io.Discard)
+	cfg, err := parseConfig([]string{"-config", path, "-read-timeout=6s"}, io.Discard)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if cfg.primary != "mongodb40:27017" || cfg.httpListen != "127.0.0.1:8080" || cfg.metrics == nil ||
-		cfg.mirror.Capacity != 24 || cfg.mirror.MaxBytes != 123456 || cfg.mirror.Lag != 200*time.Millisecond ||
-		cfg.mirror.FlushInterval != 50*time.Millisecond || cfg.mirror.FlushRecords != 12 || cfg.mirror.FlushBytes != 4567 || cfg.relayIdleWake != 250*time.Microsecond ||
-		cfg.mirror.Retries != 0 || cfg.mirror.Timeout != 6*time.Second || cfg.mirror.OplogDir != "/var/lib/mongo-adapter" ||
+		cfg.switchDelay != 200*time.Millisecond || cfg.relayIdleWake != 250*time.Microsecond || cfg.readTimeout != 6*time.Second ||
 		cfg.mirrorURI != "mongodb+srv://test:S%23ecret@cluster.invalid/?retryWrites=true&w=majority" {
 		t.Fatal("incorrect mounted settings or CLI precedence")
 	}

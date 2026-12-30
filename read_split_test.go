@@ -16,12 +16,12 @@ import (
 func TestReadSplitConfig(t *testing.T) {
 	args := []string{"-uri=mongodb://legacy", "-mirror-uri=mongodb://target"}
 	cfg, err := parseConfig(args, io.Discard)
-	if err != nil || cfg.mirror.TargetReadPercent != 0 || cfg.mirror.CompareReads {
+	if err != nil || cfg.targets[1].Effective != 0 {
 		t.Fatal(err)
 	}
 	for val, want := range map[string]int{"50:50": 50, "0:100": 100, "30 70": 70, "100:0": 0} {
 		cfg, err = parseConfig(append(args, "-read-split="+val), io.Discard)
-		if err != nil || cfg.mirror.TargetReadPercent != want {
+		if err != nil || cfg.targets[1].Effective != want {
 			t.Fatal(val, err)
 		}
 	}
@@ -41,11 +41,11 @@ func TestReadSplitConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg, err = parseConfig([]string{"-config=" + path}, io.Discard)
-	if err != nil || cfg.mirror.TargetReadPercent != 70 {
+	if err != nil || cfg.targets[1].Effective != 70 {
 		t.Fatal(err)
 	}
-	cfg, err = parseConfig([]string{"-read-split=100:0", "-config=" + path, "-mirror-compare-reads"}, io.Discard)
-	if err != nil || cfg.mirror.TargetReadPercent != 0 || !cfg.mirror.CompareReads {
+	cfg, err = parseConfig([]string{"-read-split=100:0", "-config=" + path}, io.Discard)
+	if err != nil || cfg.targets[1].Effective != 0 {
 		t.Fatal(err)
 	}
 }
@@ -58,12 +58,12 @@ func TestCompatibilityHTTP(t *testing.T) {
 	if w.Code != 404 {
 		t.Fatal(w.Code)
 	}
-	a.targets = []targetConfig{{Mode: modeForward}, {Mode: modeParse}}
-	a.mirrors = []mirrorMonitor{{stats: func() mirror.Stats { return mirror.Stats{} },
-		findings: func() []mirror.Finding { return []mirror.Finding{{Rule: "projection_path_collision", Count: 3}} }}}
+	o := mirror.NewObserver()
+	o.Close()
+	a.live = &liveRoutes{observer: o}
 	w = httptest.NewRecorder()
 	a.ServeHTTP(w, req)
-	if w.Code != 200 || !bytes.Contains(w.Body.Bytes(), []byte(`"count":3`)) || w.Header().Get("Cache-Control") != "no-store" {
+	if w.Code != 200 || !bytes.Contains(w.Body.Bytes(), []byte(`[]`)) || w.Header().Get("Cache-Control") != "no-store" {
 		t.Fatal(w)
 	}
 }

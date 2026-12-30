@@ -9,8 +9,9 @@ import (
 	"strings"
 	"testing"
 
-	"finishy1995/mongo-adapter/mirror"
+	"finishy1995/mongo-adapter/network"
 	"finishy1995/mongo-adapter/plugins"
+	"finishy1995/mongo-adapter/routing"
 )
 
 func configFromYAML(t *testing.T, data string, args ...string) (config, error) {
@@ -34,13 +35,12 @@ const dualTargets = `targets:
 `
 
 func TestTargetPlan(t *testing.T) {
-	cfg, err := configFromYAML(t, dualTargets+"mirror-queue: 12\n", "-mirror-queue=17")
+	cfg, err := configFromYAML(t, dualTargets+"switch-delay: 12ms\n", "-switch-delay=17ms")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.primary != "legacy:27017" || cfg.mirror.Primary != cfg.primary || cfg.mirror.Capacity != 17 ||
-		cfg.targets[0].Effective != 70 || cfg.targets[1].Effective != 30 || cfg.targets[1].ReadPercent != 40 ||
-		cfg.mirror.TargetReadPercent != 30 || cfg.mirrorURI != cfg.targets[1].URI {
+	if cfg.primary != "legacy:27017" || cfg.writer != "target-2" || cfg.switchDelay.Milliseconds() != 17 ||
+		cfg.targets[0].Effective != 70 || cfg.targets[1].Effective != 30 || cfg.targets[1].ReadPercent != 40 {
 		t.Fatal("priority, clipping or flag override lost")
 	}
 	for _, tc := range []struct {
@@ -54,7 +54,7 @@ func TestTargetPlan(t *testing.T) {
 		for _, n := range tc.requested {
 			targets = append(targets, targetConfig{ReadPercent: n})
 		}
-		allocateReads(targets)
+		allocateReads(targets, "")
 		var got []int
 		for _, target := range targets {
 			got = append(got, target.Effective)
@@ -79,7 +79,7 @@ func TestTargetModes(t *testing.T) {
   - {mode: parse, uri: 'mongodb://user:secret@a', priority: 8, read-percent: 30}
   - {mode: parse, uri: 'mongodb://c', priority: 1, read-percent: 40}
 `)
-	if err != nil || cfg.primary != "" || cfg.mirror.Primary == "" || cfg.uri != "mongodb://user:secret@a" ||
+	if err != nil || cfg.primary != "" || cfg.writer != "target-2" || cfg.uri != "mongodb://user:secret@a" ||
 		cfg.targets[1].URI != "mongodb://b" || cfg.targets[1].Effective != 40 || cfg.targets[2].Effective != 30 {
 		t.Fatal("parsed primary, stable tie or multi-target share lost", err)
 	}
@@ -88,8 +88,8 @@ func TestTargetModes(t *testing.T) {
 	if err != nil || cfg.allowMember("other:27017") || cfg.allowMember("shadow:27017") || !cfg.allowMember("third:27017") {
 		t.Fatal("replica set exclusions", err)
 	}
-	if _, err := configFromYAML(t, strings.Replace(dualTargets, "70", "100", 1), "-mirror-compare-reads"); err != nil {
-		t.Fatal("comparison must use effective shares", err)
+	if _, err := configFromYAML(t, strings.Replace(dualTargets, "70", "100", 1), "-mirror-compare-reads"); err == nil {
+		t.Fatal("retired mirror option accepted", err)
 	}
 }
 
@@ -128,34 +128,27 @@ func TestTargetStatus(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a := &statusAPI{metrics: &plugins.Metrics{}, targets: cfg.targets, mirrors: make([]mirrorMonitor, 2)}
-	a.primaryOK.Store(true)
-	for i := range a.mirrors {
-		m := &a.mirrors[i]
-		m.ok.Store(true)
-		m.stats = func() mirror.Stats { return mirror.Stats{Sequence: uint64(i + 5), Gap: i == 1} }
-		m.findings = func() []mirror.Finding { return []mirror.Finding{{Count: uint64(i + 1)}} }
+	p, err := routing.New([]*routing.Target{{Name: "target-2"}, {Name: "target-1"}, {Name: "target-3"}}, cfg.selection())
+	if err != nil {
+		t.Fatal(err)
 	}
-	h := getStatus(t, a, "/health", 503)
-	if h["gap"] != true || h["target_ok"] != false || h["primary_ok"] != true {
+	a := &statusAPI{metrics: &plugins.Metrics{}, live: &liveRoutes{router: network.Routes{Plan: p}}}
+	p.Targets[2].Unavailable.Store(true)
+	if h := getStatus(t, a, "/health", 200); h["primary_ok"] != true || h["writer"] != "target-2" {
 		t.Fatal(h)
 	}
 	status := getStatus(t, a, "/status", 200)
 	raw, _ := json.Marshal(status)
-	if strings.Contains(string(raw), "secret") || strings.Contains(string(raw), "mongodb://") {
-		t.Fatal("status exposes target URI")
+	if strings.Contains(string(raw), "secret") || strings.Contains(string(raw), "mongodb://") || strings.Contains(string(raw), "mirror") {
+		t.Fatal("leak or replay settings in status")
 	}
 	nodes := status["targets"].([]any)
 	second := nodes[1].(map[string]any)
-	if len(nodes) != 3 || nodes[0].(map[string]any)["primary"] != true || second["read_percent"] != 40.0 ||
-		second["effective_read_percent"] != 30.0 || second["ok"] != true || second["mirror"].(map[string]any)["seq"] != 5.0 ||
-		nodes[2].(map[string]any)["ok"] != false {
+	if len(nodes) != 3 || nodes[0].(map[string]any)["primary"] != true || second["read_percent"] != 40.0 || second["effective_read_percent"] != 30.0 || second["ok"] != true || nodes[2].(map[string]any)["ok"] != false {
 		t.Fatal(status)
 	}
-	raw, _ = json.Marshal(a.findings())
-	if !strings.Contains(string(raw), `"count":2`) || strings.Index(string(raw), `"target":2`) >= strings.Index(string(raw), `"target":1`) {
-		t.Fatal(string(raw))
-	}
+	p.Targets[0].Unavailable.Store(true)
+	getStatus(t, a, "/health", 503)
 }
 
 func TestDeploymentTemplate(t *testing.T) {
@@ -166,7 +159,7 @@ func TestDeploymentTemplate(t *testing.T) {
 	file := strings.Replace(string(template), "REPLACE_WITH_ATLAS_SRV_URI", "mongodb://target80:27017/?directConnection=true", 1)
 	cfg, err := configFromYAML(t, file)
 	if err != nil || len(cfg.targets) != 2 || cfg.primary != "mongodb40:27017" || cfg.targets[0].Effective != 100 ||
-		cfg.targets[1].Effective != 0 || cfg.mirror.Primary != cfg.primary || cfg.mirror.OplogDir != "/var/lib/mongo-adapter" {
+		cfg.targets[1].Effective != 0 || cfg.writer != "legacy" {
 		t.Fatal("deployment template no longer selects primary-only reads", err)
 	}
 }

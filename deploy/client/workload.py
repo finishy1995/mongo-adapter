@@ -82,17 +82,12 @@ def orders(collection, client, slot):
 
 
 def pause_reason(status):
-    if status.get("mode") != "mirror" or not status.get("mirror"):
-        return "mirror_required"
-    mirror = status["mirror"]
-    if mirror["gap"]:
-        return "gap:" + mirror["stop"]
+    if status.get("mode") != "routing" or status.get("writer") != "legacy":
+        return "unexpected_writer"
     if not status["healthy"]:
         return "unhealthy"
-    # Leave ample space for both clients between samples, even on a slow WAN.
-    if (mirror["pending"] >= min(100, mirror["capacity"] / 2)
-            or mirror["bytes"] >= mirror["max_bytes"] / 2):
-        return "backlog"
+    if any(t["effective_read_percent"] and not t["primary"] for t in status["targets"]):
+        return "requires_writer_reads"
     return ""
 
 

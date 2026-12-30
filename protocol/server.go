@@ -139,7 +139,7 @@ func (s *Server) prepare(ctx context.Context, state connectionContext, buf []byt
 	var raw bson.Raw
 	var database string
 	// A previous legacy write must be consumed by the very next command.
-	if db != nil && (state == nil || state.Context() == nil) {
+	if clientFor(ctx) != nil && (state == nil || state.Context() == nil) {
 		raw, database, r.event.Command = e.driverCommand()
 	}
 	if raw != nil {
@@ -156,7 +156,7 @@ func (s *Server) prepare(ctx context.Context, state connectionContext, buf []byt
 	r.unconfirmed = err != nil
 	log.Debugf("Request %d, opcode %d, command %s", id, op, r.event.Command)
 	if req.legacyCursor {
-		r.frame, r.More = cursorReply(state, id, req, result)
+		r.frame, r.More = cursorReplyOn(ctx, state, id, req, result)
 	} else if !req.noReply {
 		r.frame = responseFrame(id, op, result)
 	}
@@ -212,4 +212,11 @@ func writePacket(conn io.Writer, frame []byte) bool {
 		return false
 	}
 	return true
+}
+
+// WireResponse retains only the response. Completion hooks still run on gnet.
+func (s *Server) WireResponse(name string, start time.Time, frame []byte, noReply bool) Response {
+	return Response{frame: frame, valid: noReply || len(frame) > 0, hooks: s.hooks, start: start, event: RequestEvent{
+		Command: name, Success: noReply || commandSucceeded(ReplyDocument(frame, false)),
+	}}
 }

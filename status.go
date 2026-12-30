@@ -1,23 +1,22 @@
 package main
 
 import (
-	"cmp"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"finishy1995/mongo-adapter/library/log"
-	"finishy1995/mongo-adapter/mirror"
 	"finishy1995/mongo-adapter/network"
 	"finishy1995/mongo-adapter/plugins"
 	"finishy1995/mongo-adapter/protocol"
+	"finishy1995/mongo-adapter/routing"
 
 	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/options"
@@ -27,51 +26,42 @@ type statusAPI struct {
 	started   time.Time
 	metrics   *plugins.Metrics
 	targets   []targetConfig
-	mirrors   []mirrorMonitor
-	capacity  int
-	maxBytes  int64
+	live      *liveRoutes
 	primaryOK atomic.Bool
 	stopping  <-chan struct{}
 }
 
-type mirrorMonitor struct {
-	ok       atomic.Bool
-	stats    func() mirror.Stats
-	findings func() []mirror.Finding
-}
-
 type targetStatus struct {
 	targetConfig
-	Primary bool          `json:"primary"`
-	OK      bool          `json:"ok"`
-	Mirror  *mirrorStatus `json:"mirror,omitempty"`
+	Primary   bool   `json:"primary"`
+	OK        bool   `json:"ok"`
+	Reads     uint64 `json:"reads"`
+	Commands  uint64 `json:"writer_commands"`
+	Fallbacks uint64 `json:"fallbacks"`
 }
 
 type health struct {
 	Mode      string `json:"mode"`
 	Healthy   bool   `json:"healthy"`
 	PrimaryOK bool   `json:"primary_ok"`
-	TargetOK  *bool  `json:"target_ok,omitempty"`
-	Gap       bool   `json:"gap"`
-}
-
-type mirrorStatus struct {
-	mirror.Stats
-	Capacity int   `json:"capacity"`
-	MaxBytes int64 `json:"max_bytes"`
-	LagMS    int64 `json:"lag_ms"`
+	Writer    string `json:"writer"`
 }
 
 type status struct {
 	health
 	Uptime  int64           `json:"uptime_seconds"`
 	Traffic plugins.Traffic `json:"traffic"`
-	Mirror  *mirrorStatus   `json:"mirror,omitempty"`
 	Targets []targetStatus  `json:"targets"`
+	Routing *routing.Status `json:"routing,omitempty"`
 }
 
 func (a *statusAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path != "/health" && r.URL.Path != "/status" && !(r.URL.Path == "/compatibility" && len(a.mirrors) > 0) {
+	w.Header().Set("Cache-Control", "no-store")
+	if r.URL.Path == "/reload" && a.live != nil && a.live.token != "" {
+		a.reload(w, r)
+		return
+	}
+	if r.URL.Path != "/health" && r.URL.Path != "/status" && !(r.URL.Path == "/compatibility" && a.live != nil) {
 		http.NotFound(w, r)
 		return
 	}
@@ -80,42 +70,39 @@ func (a *statusAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
+	w.Header().Set("Content-Type", "application/json")
+	if r.URL.Path == "/compatibility" {
+		_ = json.NewEncoder(w).Encode(a.live.observer.Findings())
+		return
+	}
 	s := status{Uptime: int64(time.Since(a.started).Seconds())}
 	s.Mode, s.PrimaryOK = "translation", a.primaryOK.Load()
-	s.Healthy = s.PrimaryOK
-	if len(a.targets) > 0 {
-		if a.targets[0].Mode == modeForward {
+	if a.live != nil {
+		p := a.live.router.Plan
+		st := p.Status()
+		s.Mode, s.Writer, s.Routing = "routing", st.Writer, &st
+		for _, t := range st.Routes {
+			backend := p.Targets[p.Index(t.Name)]
+			ok := !backend.Unavailable.Load()
+			if t.Name == st.Writer {
+				s.PrimaryOK = ok
+			}
+			s.Targets = append(s.Targets, targetStatus{targetConfig: t, Primary: t.Name == st.Writer, OK: ok,
+				Reads: backend.Reads.Load(), Commands: backend.Commands.Load(), Fallbacks: backend.Fallbacks.Load()})
+		}
+	} else if len(a.targets) > 0 {
+		t := a.targets[0]
+		if t.Mode == modeForward {
 			s.Mode = "forward"
 		}
-		s.Targets = append(s.Targets, targetStatus{targetConfig: a.targets[0], Primary: true, OK: s.PrimaryOK})
+		s.Writer = t.Name
+		s.Targets = append(s.Targets, targetStatus{targetConfig: t, Primary: true, OK: s.PrimaryOK})
 	}
-	if len(a.mirrors) > 0 {
-		allOK := true
-		for i := range a.mirrors {
-			m := &a.mirrors[i]
-			st := m.stats()
-			ok := m.ok.Load() && !st.Gap
-			s.Gap = s.Gap || st.Gap
-			allOK = allOK && ok
-			detail := &mirrorStatus{Stats: st, Capacity: a.capacity, MaxBytes: a.maxBytes, LagMS: st.Lag.Milliseconds()}
-			s.Targets = append(s.Targets, targetStatus{targetConfig: a.targets[i+1], OK: ok, Mirror: detail})
-			if len(a.mirrors) == 1 {
-				s.Mirror = detail // preserve the existing two-node API
-			}
-		}
-		s.Mode, s.TargetOK = "mirror", &allOK
-		s.Healthy = s.Healthy && allOK
-	}
+	s.Healthy = s.PrimaryOK
 	select {
 	case <-a.stopping:
 		s.Healthy = false
 	default:
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store")
-	if r.URL.Path == "/compatibility" {
-		_ = json.NewEncoder(w).Encode(a.findings())
-		return
 	}
 	if r.URL.Path == "/health" {
 		if !s.Healthy {
@@ -128,29 +115,40 @@ func (a *statusAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(s)
 }
 
-// Keep the historical flat response for one mirror. With multiple
-// checkers the target index refers to the resolved order in /status.
-func (a *statusAPI) findings() any {
-	if len(a.mirrors) == 1 {
-		return a.mirrors[0].findings()
+func (a *statusAPI) reload(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
 	}
-	type finding struct {
-		mirror.Finding
-		Target int `json:"target"`
+	if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+a.live.token)) != 1 {
+		w.Header().Set("WWW-Authenticate", "Bearer")
+		w.WriteHeader(http.StatusUnauthorized)
+		return
 	}
-	out := []finding{}
-	for i := range a.mirrors {
-		for _, entry := range a.mirrors[i].findings() {
-			out = append(out, finding{entry, i + 1})
+	w.Header().Set("Content-Type", "application/json")
+	if err := a.live.reload(r.Context()); err != nil {
+		code := http.StatusBadRequest
+		switch err {
+		case routing.ErrConflict, routing.ErrUnconfirmed:
+			code = http.StatusConflict
+		case routing.ErrUnavailable, routing.ErrCDC:
+			code = http.StatusServiceUnavailable
+		case context.DeadlineExceeded, context.Canceled:
+			code = http.StatusGatewayTimeout
 		}
+		w.WriteHeader(code)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+		return
 	}
-	slices.SortStableFunc(out, func(x, y finding) int { return cmp.Compare(y.Count, x.Count) })
-	return out
+	st := a.live.router.Plan.Status()
+	log.Infof("Routing generation %d active, writer %s", st.Generation, st.Writer)
+	_ = json.NewEncoder(w).Encode(st)
 }
 
 // HTTP polling never creates a database operation. Probe each side independently
 // in the background, only after gnet has bound the application listener.
-func probe(ctx context.Context, ready <-chan struct{}, ping func(context.Context) error, ok *atomic.Bool) {
+func probe(ctx context.Context, ready <-chan struct{}, ping func(context.Context) error, set func(bool)) {
 	select {
 	case <-ctx.Done():
 		return
@@ -160,7 +158,7 @@ func probe(ctx context.Context, ready <-chan struct{}, ping func(context.Context
 	defer ticker.Stop()
 	for {
 		attempt, cancel := context.WithTimeout(ctx, 3*time.Second)
-		ok.Store(ping(attempt) == nil)
+		set(ping(attempt) == nil)
 		cancel()
 		select {
 		case <-ctx.Done():
@@ -170,21 +168,20 @@ func probe(ctx context.Context, ready <-chan struct{}, ping func(context.Context
 	}
 }
 
-func startHTTP(parent context.Context, cfg config, router *mirror.Router, rs *network.ReplicaSet, ready <-chan struct{}) (func(), error) {
+func startHTTP(parent context.Context, cfg config, live *liveRoutes, rs *network.ReplicaSet, ready <-chan struct{}) (func(), error) {
 	ln, err := net.Listen("tcp", cfg.httpListen)
 	if err != nil {
 		return nil, fmt.Errorf("bind -http-listen: %w", err)
 	}
 	a := &statusAPI{
 		started: time.Now(), metrics: cfg.metrics, stopping: parent.Done(),
-		capacity: cfg.mirror.Capacity, maxBytes: cfg.mirror.MaxBytes,
-		targets: cfg.targets, mirrors: make([]mirrorMonitor, len(router.Targets())),
+		targets: cfg.targets, live: live,
 	}
 	primaryPing := protocol.Ping
 	var primary *mongo.Client
 	if rs != nil {
 		primaryPing = rs.Ping
-	} else if cfg.primary != "" {
+	} else if live == nil && cfg.primary != "" {
 		// The raw relay has no shared driver pool. Use a direct, ping-only
 		// client for monitoring without involving any application socket.
 		primary, err = mongo.Connect(parent, options.Client().SetHosts([]string{cfg.primary}).SetDirect(true))
@@ -196,13 +193,10 @@ func startHTTP(parent context.Context, cfg config, router *mirror.Router, rs *ne
 	}
 	ctx, cancel := context.WithCancel(parent)
 	var workers sync.WaitGroup
-	workers.Go(func() { probe(ctx, ready, primaryPing, &a.primaryOK) })
-	for i, v := range router.Targets() {
-		m := &a.mirrors[i]
-		m.stats, m.findings = v.Stats, v.Findings
-		workers.Go(func() { probe(ctx, ready, v.Ping, &m.ok) })
+	if live == nil {
+		workers.Go(func() { probe(ctx, ready, primaryPing, a.primaryOK.Store) })
 	}
-	server := &http.Server{Handler: a, ReadHeaderTimeout: 3 * time.Second, WriteTimeout: 5 * time.Second, IdleTimeout: 30 * time.Second}
+	server := &http.Server{Handler: a, ReadHeaderTimeout: 3 * time.Second, WriteTimeout: time.Hour + time.Minute, BaseContext: func(net.Listener) context.Context { return ctx }, IdleTimeout: 30 * time.Second}
 	log.Infof("Adapter HTTP health and status listening on %s", ln.Addr())
 	workers.Go(func() {
 		if err := server.Serve(ln); !errors.Is(err, http.ErrServerClosed) {

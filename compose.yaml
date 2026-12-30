@@ -48,7 +48,6 @@ services:
         read_only: true
         bind:
           create_host_path: false
-      - adapter-oplog:/var/lib/mongo-adapter
     ports:
       - "127.0.0.1:${ADAPTER_HTTP_PORT:-8080}:8080"
     healthcheck:
@@ -75,4 +74,3 @@ networks:
 volumes:
   mongo40-data:
   mongo40-config:
-  adapter-oplog:

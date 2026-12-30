@@ -1,0 +1,176 @@
+package routing
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"testing/synctest"
+	"time"
+)
+
+func two(t *testing.T) (*Plan, Selection) {
+	t.Helper()
+	a, b := Route{Name: "a", Mode: "forward", Effective: 100}, Route{Name: "b", Mode: "parse"}
+	p, err := New([]*Target{{Name: "a"}, {Name: "b", Writable: func(context.Context) error { return nil }}}, Selection{Writer: "a", Routes: []Route{a, b}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.Effective, b.Effective = 0, 100
+	return p, Selection{Writer: "b", Routes: []Route{b, a}, Delay: 100 * time.Millisecond}
+}
+
+func TestAdmissionAndRollback(t *testing.T) {
+	for _, reason := range []string{"ok", "veto", "unknown", "offline", "cancel", "disconnected"} {
+		t.Run(reason, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				p, next := two(t)
+				if i, err := p.Admit(t.Context()); err != nil || i != 0 {
+					t.Fatal(i, err)
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				done := make(chan error, 1)
+				go func() {
+					done <- p.Reload(ctx, next, func(context.Context, string, string) error {
+						if reason == "veto" {
+							return errors.New("behind")
+						}
+						if reason == "offline" {
+							p.Targets[1].Writable = nil
+						}
+						return nil
+					})
+				}()
+				synctest.Wait()
+				if p.Writer() != 0 || p.Read() != 0 || p.Status().SwitchingTo != "b" {
+					t.Fatal("early cutover")
+				}
+				if err := p.Reload(ctx, next, nil); err != ErrConflict {
+					t.Fatal(err)
+				}
+				client, disconnect := context.WithCancel(t.Context())
+				defer disconnect()
+				got := make(chan int, 1)
+				go func() {
+					i, err := p.Admit(client)
+					if err != nil {
+						got <- -1
+						return
+					}
+					got <- i
+					p.Done(true)
+				}()
+				synctest.Wait()
+				time.Sleep(2 * time.Second)
+				if s := p.Status(); s.Waiting != 1 || s.InFlight != 1 || len(got) != 0 {
+					t.Fatal(s)
+				}
+				if reason == "disconnected" {
+					disconnect()
+				}
+				if reason == "cancel" {
+					cancel()
+				}
+				p.Done(reason != "unknown")
+				synctest.Wait()
+				if reason != "cancel" && reason != "unknown" {
+					time.Sleep(99 * time.Millisecond)
+					if p.Writer() != 0 || len(done) > 0 {
+						t.Fatal("pause overlapped drain")
+					}
+					time.Sleep(time.Millisecond)
+				}
+				err := <-done
+				want := map[string]error{"veto": ErrCDC, "unknown": ErrUnconfirmed, "offline": ErrUnavailable, "cancel": context.Canceled}[reason]
+				if err != want {
+					t.Fatalf("reload: %v, want %v", err, want)
+				}
+				writer := 0
+				if want == nil {
+					writer = 1
+				}
+				if p.Writer() != writer || p.Read() != writer {
+					t.Fatal("partial activation")
+				}
+				if reason == "disconnected" {
+					writer = -1
+				}
+				if i := <-got; i != writer {
+					t.Fatal("queued command", i)
+				}
+				synctest.Wait()
+				if st := p.Status(); st.Waiting != 0 || st.InFlight != 0 || st.SwitchingTo != "" {
+					t.Fatal(st)
+				}
+			})
+		})
+	}
+}
+
+func TestReadOnlyReloadAndInvalidPlans(t *testing.T) {
+	p, next := two(t)
+	p.Targets[1].Writable = nil
+	if err := p.Reload(t.Context(), next, nil); err != ErrUnavailable {
+		t.Fatal(err)
+	}
+	next.Writer = "a"
+	next.Delay = time.Hour
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if err := p.Reload(ctx, next, func(context.Context, string, string) error { return errors.New("unexpected hook") }); err != nil {
+		t.Fatal(err)
+	}
+	if p.Writer() != 0 || p.Read() != 1 {
+		t.Fatal("read schedule")
+	}
+	p.Targets[1].Unavailable.Store(true)
+	if p.Read() != 0 || p.Targets[1].Fallbacks.Load() != 1 {
+		t.Fatal("unhealthy read fallback")
+	}
+	for _, s := range []Selection{
+		{Writer: "missing", Routes: next.Routes},
+		{Writer: "a"},
+		{Writer: "a", Routes: []Route{next.Routes[1], next.Routes[1]}},
+		{Writer: "a", Routes: []Route{next.Routes[1], {Name: "b", Mode: "parse", Effective: 50}}},
+	} {
+		if err := p.Reload(ctx, s, nil); err != ErrInvalid {
+			t.Fatal(err)
+		}
+	}
+	if _, err := New([]*Target{{Name: "a"}, {Name: "a"}}, next); err == nil {
+		t.Fatal("duplicate")
+	}
+	if _, err := New(nil, next); err == nil {
+		t.Fatal("empty")
+	}
+	cancel()
+	if err := p.Reload(ctx, next, nil); err == nil {
+		t.Fatal("canceled")
+	}
+	if _, err := p.Admit(ctx); err == nil {
+		t.Fatal("admitted canceled")
+	}
+}
+
+func TestForwardCanOnlyBeTheInitialWriter(t *testing.T) {
+	p, next := two(t)
+	first := p.Status().Selection
+	next.Delay = 0
+	if err := p.Reload(t.Context(), next, nil); err != nil {
+		t.Fatal(err)
+	}
+	p.Targets[0].Writable = func(context.Context) error {
+		t.Fatal("forward must be refused before probing")
+		return nil
+	}
+	if err := p.Reload(t.Context(), first, nil); err != ErrForward {
+		t.Fatal(err)
+	}
+	first.Routes[0].Mode = "parse"
+	if err := p.Reload(t.Context(), first, nil); err != ErrIdentity {
+		t.Fatal(err)
+	}
+	if st := p.Status(); st.Writer != "b" || st.Generation != 2 || st.SwitchingTo != "" {
+		t.Fatal(st)
+	}
+}

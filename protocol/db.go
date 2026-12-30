@@ -22,7 +22,7 @@ var db *mongo.Client
 // must not grow a cache, and a new client must never reuse the old handle.
 var recentDatabase atomic.Pointer[mongo.Database]
 
-func targetDatabase(name string) *mongo.Database {
+func databaseFor(db *mongo.Client, name string) *mongo.Database {
 	if d := recentDatabase.Load(); d != nil && d.Client() == db && d.Name() == name {
 		return d
 	}
@@ -55,4 +55,19 @@ func DisconnectMongoDB(ctx context.Context) error {
 		return nil
 	}
 	return client.Disconnect(ctx)
+}
+
+// Multi-target workers bind a client to one command, never to the process.
+// Keep the historical default for standalone translation and its embedders.
+type clientKey struct{}
+
+func WithClient(ctx context.Context, client *mongo.Client) context.Context {
+	return context.WithValue(ctx, clientKey{}, client)
+}
+
+func clientFor(ctx context.Context) *mongo.Client {
+	if c, ok := ctx.Value(clientKey{}).(*mongo.Client); ok {
+		return c
+	}
+	return db
 }

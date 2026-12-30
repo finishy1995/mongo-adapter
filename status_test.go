@@ -12,7 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"finishy1995/mongo-adapter/mirror"
 	"finishy1995/mongo-adapter/plugins"
 	"finishy1995/mongo-adapter/protocol"
 
@@ -34,7 +33,7 @@ func getStatus(t *testing.T, api http.Handler, path string, want int) map[string
 }
 
 func TestStatusAPI(t *testing.T) {
-	a := &statusAPI{metrics: &plugins.Metrics{}, started: time.Now(), capacity: 256, maxBytes: 2048}
+	a := &statusAPI{metrics: &plugins.Metrics{}, started: time.Now()}
 	if h := getStatus(t, a, "/health", 503); h["healthy"] != false || h["primary_ok"] != false {
 		t.Fatal(h)
 	}
@@ -50,32 +49,6 @@ func TestStatusAPI(t *testing.T) {
 		if s["healthy"] != true || s["mirror"] != nil || traffic["insert"] != 1.0 || traffic["failed"] != 1.0 {
 			t.Fatal(s)
 		}
-	}
-	stats := mirror.Stats{Pending: 2, Unflushed: 3, Sequence: 9, Checkpoint: 7, Lag: 112 * time.Millisecond, Matched: 7}
-	a.targets = []targetConfig{{Mode: modeForward}, {Mode: modeParse}}
-	a.mirrors = []mirrorMonitor{{stats: func() mirror.Stats { return stats }}}
-	if h := getStatus(t, a, "/health", 503); h["target_ok"] != false || h["mode"] != "mirror" || h["gap"] != false {
-		t.Fatal(h)
-	}
-	a.mirrors[0].ok.Store(true)
-	stats.SyncStats = mirror.SyncStats{SyncLagMS: 1120, LastSyncMS: 17, SyncThresholdMS: 1000, SyncWarning: "target replay over 1s"}
-	getStatus(t, a, "/health", 200)
-	s := getStatus(t, a, "/status", 200)
-	m := s["mirror"].(map[string]any)
-	if m["sync_lag_ms"] != 1120.0 || m["last_sync_ms"] != 17.0 || m["sync_threshold_ms"] != 1000.0 || m["sync_warning"] != stats.SyncWarning || s["healthy"] != true {
-		t.Fatal("sync warning should not trip the health check", s)
-	}
-	if m["pending"] != 2.0 || m["capacity"] != 256.0 || m["max_bytes"] != 2048.0 || m["lag_ms"] != 112.0 ||
-		m["seq"] != 9.0 || m["checkpoint"] != 7.0 || m["matched"] != 7.0 || m["unflushed"] != 3.0 {
-		t.Fatal(m)
-	}
-	stats.Gap, stats.StopReason = true, "oplog_capacity"
-	if h := getStatus(t, a, "/health", 503); h["gap"] != true || h["target_ok"] != false {
-		t.Fatal(h)
-	}
-	s = getStatus(t, a, "/status", 200)
-	if s["healthy"] != false || s["mirror"].(map[string]any)["stop"] != stats.StopReason {
-		t.Fatal(s)
 	}
 	for _, tc := range []struct {
 		method, path string
@@ -110,7 +83,7 @@ func TestProbeReadinessAndCancellation(t *testing.T) {
 					return errors.New("unavailable")
 				}
 				return nil
-			}, &ok)
+			}, ok.Store)
 		}()
 		close(ready)
 		select {

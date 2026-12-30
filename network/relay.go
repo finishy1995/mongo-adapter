@@ -20,15 +20,15 @@ import (
 // the same event loop, so forwarding needs neither locks nor a driver pool.
 type Relay struct {
 	gnet.BuiltinEventEngine
-	Primary    string
-	ReplicaSet *ReplicaSet
-	Expose     string
-	Mirrors    *mirror.Router
-	Hook       protocol.Hook
-	IdleWake   time.Duration
-	writes     list.List // one ingress loop owns write admission across all sockets
-	waker      idleLoop
-	readers    sync.WaitGroup
+	Primary      string
+	ReplicaSet   *ReplicaSet
+	Expose       string
+	legacyReplay *mirror.Router // Historical replay tests only. Live multi-target traffic uses Routes.
+	Hook         protocol.Hook
+	IdleWake     time.Duration
+	writes       list.List // empty unless the historical test router is installed
+	waker        idleLoop
+	readers      sync.WaitGroup
 }
 
 type pair struct {
@@ -108,13 +108,13 @@ func (r *Relay) OnOpen(c gnet.Conn) ([]byte, gnet.Action) {
 		if !r.flush(p) {
 			return nil, gnet.Close
 		}
-		if r.Mirrors.SplitReads() {
+		if r.legacyReplay.SplitReads() {
 			p.resume()
 		}
 		return nil, gnet.None
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	p := &pair{client: c, streams: r.Mirrors.NewStreams(r.Hook), cancel: cancel}
+	p := &pair{client: c, streams: r.legacyReplay.NewStreams(r.Hook), cancel: cancel}
 	c.SetContext(p)
 	loop := c.EventLoop()
 	r.waker.open(loop, r.IdleWake)
@@ -240,7 +240,7 @@ func (r *Relay) OnTraffic(c gnet.Conn) gnet.Action {
 	}
 	fromClient := c == p.client
 	for {
-		if fromClient && r.Mirrors.SplitReads() && (p.primary == nil || p.waiting) {
+		if fromClient && r.legacyReplay.SplitReads() && (p.primary == nil || p.waiting) {
 			if c.InboundBuffered() > 2*protocol.MaxMessageSize {
 				return gnet.Close
 			}
@@ -313,8 +313,8 @@ func (r *Relay) forward(p *pair, frame []byte, fromClient bool) bool {
 		return ok
 	}
 
-	if r.Mirrors.SplitReads() {
-		if cmd, target := r.Mirrors.RouteRead(frame, name); target {
+	if r.legacyReplay.SplitReads() {
+		if cmd, target := r.legacyReplay.RouteRead(frame, name); target {
 			r.startRead(p, cmd)
 			return true
 		}
@@ -323,7 +323,7 @@ func (r *Relay) forward(p *pair, frame []byte, fromClient bool) bool {
 		}
 	}
 	read, known := protocol.MirrorRead(name)
-	write := r.Mirrors != nil && known && !read
+	write := r.legacyReplay != nil && known && !read
 	queued := p.primary == nil || len(p.up.queue) != 0 || write && r.writes.Len() != 0
 	if queued && p.up.bytes+len(frame) > 2*protocol.MaxMessageSize {
 		return false
@@ -373,8 +373,8 @@ func (r *Relay) discovery(p *pair, frame []byte, id uint32, request bool, name s
 		return frame
 	}
 	delete(p.hellos, id)
-	if r.Mirrors != nil {
-		r.Mirrors.ObserveHello(frame)
+	if r.legacyReplay != nil {
+		r.legacyReplay.ObserveHello(frame)
 	}
 	if r.ReplicaSet == nil {
 		return frame
@@ -402,7 +402,7 @@ func (r *Relay) startRead(p *pair, cmd mirror.Read) {
 	loop := p.client.EventLoop()
 	start := time.Now()
 	r.readers.Go(func() {
-		reply := r.Mirrors.Read(ctx, cmd)
+		reply := r.legacyReplay.Read(ctx, cmd)
 		if ctx.Err() != nil {
 			return
 		}

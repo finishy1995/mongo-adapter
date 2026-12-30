@@ -182,9 +182,11 @@ func (c *checker) record(f Finding) {
 	f.Count = prev.Count + 1
 	c.cache[key] = f
 	c.mu.Unlock()
-	c.dirty[key] = f
+	if c.db != nil {
+		c.dirty[key] = f
+		c.unflushed.Add(1)
+	}
 	c.hits.Add(1)
-	c.unflushed.Add(1)
 	if !found {
 		c.entries.Add(1)
 		log.Warnf("[COMPAT]%s rule=%s changed_in=%s command=%s see=/compatibility", c.logLabel, f.Rule, f.Version, f.Command)
@@ -226,7 +228,10 @@ func (c *checker) stats() CheckStats {
 }
 
 func (v *Verifier) Findings() []Finding {
-	c := &v.checker
+	return v.checker.findings()
+}
+
+func (c *checker) findings() []Finding {
 	c.mu.RLock()
 	out := make([]Finding, 0, len(c.cache))
 	for _, f := range c.cache {

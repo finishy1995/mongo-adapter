@@ -122,3 +122,7 @@ func (rs *ReplicaSet) Close() {
 	rs.mu.Unlock()
 	_ = rs.client.Disconnect(context.Background())
 }
+
+// ControlClient is shared by discovery, health and the reloadable listener's
+// sanitized handshake. Application traffic still uses the dedicated socket.
+func (rs *ReplicaSet) ControlClient() *mongo.Client { return rs.client }

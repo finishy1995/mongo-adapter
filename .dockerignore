@@ -7,4 +7,5 @@
 !network/*.go
 !plugins/*.go
 !protocol/*.go
+!routing/*.go
 **/*_test.go

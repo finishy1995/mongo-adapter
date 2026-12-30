@@ -5,18 +5,20 @@ import (
 	"time"
 
 	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/mongo"
 )
 
 // ExhaustCursor holds only the routing information needed to fetch another
 // legacy OP_REPLY. It never retains the client frame or the previous batch.
 type ExhaustCursor struct {
+	client                  *mongo.Client
 	database, collection    string
 	requestID, size, offset int32
 	id                      int64
 }
 
-func cursorReply(state connectionContext, requestID int32, req request, result bson.Raw) ([]byte, bool) {
-	cursor := &ExhaustCursor{requestID: requestID, database: getDBFromD(req.doc)}
+func cursorReplyOn(ctx context.Context, state connectionContext, requestID int32, req request, result bson.Raw) ([]byte, bool) {
+	cursor := &ExhaustCursor{client: clientFor(ctx), requestID: requestID, database: getDBFromD(req.doc)}
 	cursor.collection, _ = req.doc[0].Value.(string)
 	if req.doc[0].Key == "getMore" {
 		cursor.collection = req.doc[1].Value.(string)
@@ -73,6 +75,9 @@ func (c *ExhaustCursor) frame(result bson.Raw) []byte {
 
 func (c *ExhaustCursor) nextFrame(ctx context.Context) []byte {
 	cmd := append(getMore(c.collection, c.id, c.size), bson.E{Key: "$db", Value: c.database})
+	if c.client != nil {
+		ctx = WithClient(ctx, c.client)
+	}
 	result, _ := handleCommand(ctx, cmd)
 	return c.frame(result)
 }
@@ -88,6 +93,9 @@ func (c *ExhaustCursor) Close() {
 	if c.id != 0 {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
+		if c.client != nil {
+			ctx = WithClient(ctx, c.client)
+		}
 		handleCommand(ctx, bson.D{
 			{Key: "killCursors", Value: c.collection}, {Key: "cursors", Value: bson.A{c.id}},
 			{Key: "$db", Value: c.database},

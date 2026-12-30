@@ -69,13 +69,13 @@ func startConfiguredRelay(t *testing.T, relay *Relay, target string, cfg mirror.
 	if err != nil {
 		t.Fatal(err)
 	}
-	relay.Mirrors = router
+	relay.legacyReplay = router
 	return startRoutedRelay(t, relay)
 }
 
 func startRoutedRelay(t *testing.T, relay *Relay) *testRelay {
 	t.Helper()
-	targets := relay.Mirrors.Targets()
+	targets := relay.legacyReplay.Targets()
 	r := &testRelay{Relay: relay, ready: make(chan struct{})}
 	if len(targets) > 0 {
 		r.Mirror = targets[0]
@@ -248,9 +248,9 @@ func TestRelaySendsBeforeCapture(t *testing.T) {
 			}
 			defer v.Close()
 			router, _ := mirror.NewRouter(v)
-			r := &Relay{Mirrors: router}
+			r := &Relay{legacyReplay: router}
 			client, primary := &closingConn{}, &closingConn{}
-			p := &pair{client: client, primary: primary, streams: r.Mirrors.NewStreams(nil), cancel: func() {}}
+			p := &pair{client: client, primary: primary, streams: r.legacyReplay.NewStreams(nil), cancel: func() {}}
 			client.ctx, primary.ctx = p, p
 			primary.write = func(data []byte) (int, error) {
 				if st := v.Stats(); st.Sequence != 0 || st.Unflushed != 0 {
@@ -318,9 +318,9 @@ func (*benchConn) EventLoop() gnet.EventLoop { return nil }
 // should not need a trip through the asynchronous log writer.
 func BenchmarkRelayPing(b *testing.B) {
 	router, _ := mirror.NewRouter(&mirror.Verifier{})
-	r := &Relay{Mirrors: router}
+	r := &Relay{legacyReplay: router}
 	client, primary := &benchConn{}, &benchConn{}
-	p := &pair{client: client, primary: primary, streams: r.Mirrors.NewStreams(nil)}
+	p := &pair{client: client, primary: primary, streams: r.legacyReplay.NewStreams(nil)}
 	client.ctx, primary.ctx = p, p
 	request := ping(b, 11)
 	reply := relayMessage(b, 21, 11, bson.D{{Key: "ok", Value: 1}})
