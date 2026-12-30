@@ -20,12 +20,11 @@ type cursorKey struct {
 }
 
 type scan struct {
-	query      protocol.MirrorCommand
-	docs       []bson.Raw
-	bytes      int
-	updated    time.Time
-	generation int64
-	overlap    bool
+	query   protocol.MirrorCommand
+	docs    []bson.Raw
+	bytes   int
+	updated time.Time
+	overlap bool
 }
 
 func cursorReply(docs []bson.Raw) (bson.Raw, error) {
@@ -36,6 +35,7 @@ func (v *Verifier) forget(key cursorKey) {
 	if s := v.scans[key]; s != nil {
 		v.bytes.Add(-int64(s.bytes))
 		delete(v.scans, key)
+		v.changes[key] = nil
 		v.skipped.Add(1)
 	}
 }
@@ -68,7 +68,7 @@ func (v *Verifier) collect(op *operation, cmd protocol.MirrorCommand, source bso
 	default:
 		return cmd, source, true
 	}
-	s := &scan{query: cmd, docs: make([]bson.Raw, 0), generation: op.generation}
+	s := &scan{query: cmd, docs: make([]bson.Raw, 0)}
 	field := "firstBatch"
 	if cmd.Name == "getMore" {
 		key.id, _ = cmd.BSON.Lookup("getMore").AsInt64OK()
@@ -79,8 +79,9 @@ func (v *Verifier) collect(op *operation, cmd protocol.MirrorCommand, source bso
 			return cmd, nil, false
 		}
 		delete(v.scans, key)
+		v.changes[key] = nil
 		v.bytes.Add(-int64(s.bytes))
-		if s.generation != op.generation || time.Since(s.updated) > 5*time.Minute {
+		if time.Since(s.updated) > 5*time.Minute {
 			v.skipped.Add(1)
 			return cmd, nil, false
 		}
@@ -133,5 +134,6 @@ func (v *Verifier) collect(op *operation, cmd protocol.MirrorCommand, source bso
 	s.updated = time.Now()
 	s.overlap = op.overlap
 	v.scans[key] = s
+	v.changes[key] = s
 	return cmd, nil, false
 }

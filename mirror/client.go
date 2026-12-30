@@ -24,6 +24,14 @@ type executeFunc func(ctx context.Context, cmd protocol.MirrorCommand) (reply bs
 // own session, wire version, authentication and topology. Do not ping here:
 // the primary must be usable while the target is offline.
 func Connect(uri string, cfg Config) (*Verifier, error) {
+	v, err := openVerifier(cfg, uri)
+	if err != nil {
+		return nil, err
+	}
+	if v.halted() {
+		v.start(nil, nil)
+		return v, nil
+	}
 	monitor := &event.CommandMonitor{Started: func(ctx context.Context, _ *event.CommandStartedEvent) {
 		if started, ok := ctx.Value(startedKey{}).(*atomic.Bool); ok {
 			started.Store(true)
@@ -32,10 +40,10 @@ func Connect(uri string, cfg Config) (*Verifier, error) {
 	opts := options.Client().ApplyURI(uri).SetRetryReads(false).SetRetryWrites(false).SetMonitor(monitor)
 	client, err := mongo.Connect(opts)
 	if err != nil {
+		_ = v.log.db.Close()
 		return nil, errors.New("cannot initialize mirror client, check -mirror-uri")
 	}
-	v := newVerifier(cfg, executor(client))
-	v.disconnect = client.Disconnect
+	v.start(executor(client), client.Disconnect)
 	return v, nil
 }
 

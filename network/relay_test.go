@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"testing"
@@ -38,8 +39,13 @@ func (r *testRelay) OnBoot(eng gnet.Engine) gnet.Action {
 
 func startRelay(t *testing.T, primary, target string) *testRelay {
 	t.Helper()
+	return startRelayAt(t, primary, target, t.TempDir())
+}
+
+func startRelayAt(t *testing.T, primary, target, dir string) *testRelay {
+	t.Helper()
 	v, err := mirror.Connect("mongodb://"+target+"/?directConnection=true", mirror.Config{
-		Capacity: 256, MaxBytes: 128 << 20, Timeout: 5 * time.Second, Retries: 1,
+		OplogDir: dir, Primary: primary, Capacity: 256, MaxBytes: 128 << 20, Timeout: 5 * time.Second, Retries: 1,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -74,6 +80,66 @@ func startRelay(t *testing.T, primary, target string) *testRelay {
 		}
 	})
 	return r
+}
+
+func TestPrimaryAdmissionOrder(t *testing.T) {
+	ln := listenTest(t)
+	r := startRelay(t, ln.Addr().String(), listenTest(t).Addr().String())
+	deadline := time.Now().Add(5 * time.Second)
+	_ = ln.SetDeadline(deadline)
+	connect := func() (net.Conn, net.Conn) {
+		c, err := net.DialTimeout("tcp4", r.addr, time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = c.Close() })
+		up, err := ln.Accept()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = up.Close() })
+		_ = c.SetDeadline(deadline)
+		_ = up.SetDeadline(deadline)
+		return c, up
+	}
+	a, srcA := connect()
+	b, srcB := connect()
+	c, srcC := connect()
+	const id = 22
+	write := func(value int) []byte {
+		op := bson.M{"q": bson.M{"_id": 1}, "u": bson.M{"$set": bson.M{"value": value}}}
+		return relayMessage(t, id, 0, bson.D{{Key: "update", Value: "items"}, {Key: "updates", Value: bson.A{op}}, {Key: "$db", Value: "shop"}})
+	}
+	ack := func(to uint32) []byte {
+		return relayMessage(t, 99, to, bson.D{{Key: "ok", Value: 1}, {Key: "n", Value: 1}, {Key: "nModified", Value: 1}})
+	}
+	sendAndCheck(t, a, srcA, write(1))
+	second := write(2)
+	if n, err := b.Write(second); err != nil || n != len(second) {
+		t.Fatalf("send second write: %v", err)
+	}
+	waitStats(t, r.Mirror, func(s mirror.Stats) bool { return s.Sequence == 2 })
+	// Neither a different responseTo on the active socket nor a matching
+	// responseTo on another socket may release B's write.
+	sendAndCheck(t, a, srcA, ping(t, 23))
+	sendAndCheck(t, srcA, a, ack(23))
+	sendAndCheck(t, c, srcC, ping(t, id))
+	sendAndCheck(t, srcC, c, ack(id))
+	_ = srcB.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	var timeout net.Error
+	if n, err := srcB.Read(make([]byte, 1)); n != 0 || !errors.As(err, &timeout) || !timeout.Timeout() {
+		t.Fatalf("second write overtook the first: n=%d err=%v", n, err)
+	}
+	_ = srcB.SetReadDeadline(deadline)
+	sendAndCheck(t, srcA, a, ack(id))
+	got := make([]byte, len(second))
+	if _, err := io.ReadFull(srcB, got); err != nil || !bytes.Equal(got, second) {
+		t.Fatalf("second write missing or modified: %v", err)
+	}
+	sendAndCheck(t, srcB, b, ack(id))
+	if s := r.Mirror.Stats(); s.Sequence != 2 || s.Gap {
+		t.Fatalf("unexpected admission state: %+v", s)
+	}
 }
 
 func listenTest(t *testing.T) *net.TCPListener {
@@ -162,6 +228,9 @@ func TestRawRelay(t *testing.T) {
 			response := relayMessage(t, 100, 22, bson.D{{Key: "ok", Value: 1}, {Key: "n", Value: 7}})
 			sendAndCheck(t, client, src, bytes.Join([][]byte{auth, request, ping(t, 23)}, nil))
 			sendAndCheck(t, src, client, bytes.Join([][]byte{relayMessage(t, 81, 23, bson.D{{Key: "ok", Value: 1}}), response}, nil))
+			if !offline {
+				waitStats(t, r.Mirror, func(s mirror.Stats) bool { return s.Matched == 1 })
+			}
 			// Even an unsupported opcode or a stalled shadow must not alter the primary stream.
 			unknown := ping(t, 24)
 			binary.LittleEndian.PutUint32(unknown[12:], 2012)

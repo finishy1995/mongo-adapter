@@ -19,9 +19,9 @@ func (v *Verifier) writeBatch(ctx context.Context, cmd protocol.MirrorCommand) (
 	var writeErrors, upserts bson.A
 	for _, part := range parts {
 		cmd.BSON = part.BSON
-		result, uncertain, failed := v.attempt(ctx, cmd)
+		result, uncertain, failed := v.attemptPart(ctx, cmd, part.Offset != 0)
 		if failed {
-			return nil, uncertain, true
+			return nil, uncertain || part.Offset != 0, true
 		}
 		if ok, _ := result.Lookup("ok").AsInt64OK(); ok != 1 {
 			return result, false, false

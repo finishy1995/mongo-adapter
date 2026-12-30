@@ -1,16 +1,14 @@
 package mirror
 
 import (
-	"bytes"
 	"encoding/binary"
 	"time"
 
 	"finishy1995/mongo-adapter/protocol"
 )
 
-// Stream belongs to one pair of TCP connections on the same gnet loop. IDs
-// are only unique on that connection. Budget both pending requests and queued
-// replies, and never retain a slice from gnet after the callback returns.
+// Stream is confined to the socket pair's gnet loop. Only framing metadata
+// survives here. The log writer owns the captured frame until its commit.
 type Stream struct {
 	v       *Verifier
 	hook    protocol.Hook
@@ -21,81 +19,88 @@ func (v *Verifier) NewStream(hook protocol.Hook) *Stream {
 	return &Stream{v: v, hook: hook, pending: make(map[int32]*operation)}
 }
 
-func (s *Stream) Request(frame []byte) {
+// Request and Response return true when the relay must defer forwarding until
+// after fires. The caller owns immutable frames until then. The writer never
+// touches gnet buffers, and the event loop never performs disk I/O.
+func (s *Stream) Request(frame []byte, after func()) bool {
+	v := s.v
+	if v.halted() {
+		return v.waitForStop(after)
+	}
 	id := int32(binary.LittleEndian.Uint32(frame[4:]))
-	if prev := s.pending[id]; prev != nil {
-		delete(s.pending, id)
-		s.finish(prev)
-		s.v.drop(prev)
+	if s.pending[id] != nil {
+		v.trip(0, "duplicate_request_id")
+		return v.waitForStop(after)
 	}
 	name, ok := protocol.CommandName(frame)
 	if !ok {
-		s.v.skipped.Add(1)
-		// Includes unacknowledged writes and compressed operations.
-		s.v.gap.Store(true)
-		s.v.invalidations.Add(1)
-		return
+		v.skipped.Add(1)
+		switch int32(binary.LittleEndian.Uint32(frame[12:])) {
+		case protocol.OP_KILL_CURSORS: // an abandoned scan expires without comparison
+		default:
+			v.trip(0, "unobservable_operation")
+		}
+		return v.waitForStop(after)
 	}
 	read, supported := protocol.MirrorRead(name)
 	if !supported {
 		switch name {
-		case "create", "createIndexes", "drop", "dropIndexes", "dropDatabase", "renameCollection", "collMod", "mapReduce", "mapreduce", "applyOps", "commitTransaction":
-			s.v.gap.Store(true)
-			s.v.invalidations.Add(1)
+		case "create", "createIndexes", "drop", "dropIndexes", "dropDatabase", "renameCollection", "collMod", "mapReduce", "mapreduce", "applyOps", "commitTransaction", "bulkWrite":
+			v.trip(0, "unsupported_mutation")
 		}
 		if !protocol.IsHandshake(name) && name != "ping" {
-			s.v.skipped.Add(1)
+			v.skipped.Add(1)
 		}
-		return
+		return v.waitForStop(after)
 	}
-	v := s.v
 	if v.pending.Add(1) > int64(v.cfg.Capacity) {
 		v.pending.Add(-1)
-		v.lost(name)
-		return
+		v.lost("oplog_capacity")
+		return v.waitForStop(after)
 	}
 	if !v.reserve(len(frame)) {
 		v.pending.Add(-1)
-		v.lost(name)
-		return
+		v.lost("oplog_bytes")
+		return v.waitForStop(after)
 	}
-	op := &operation{id: id, name: name, start: time.Now(), request: bytes.Clone(frame)}
+	op := &operation{id: id, name: name, start: time.Now()}
 	op.overlap = v.writes.Load() > 0
 	if !read {
 		v.writes.Add(1)
-		v.sequence.Add(1)
+		v.writeEpoch.Add(1)
 	}
-	op.sequence = v.sequence.Load()
+	op.epoch = v.writeEpoch.Load()
 	s.pending[id] = op
+	// Serialize ID assignment and submission, even for callers on different
+	// loops. No transaction, socket operation or callback runs under this lock.
+	v.admit.Lock()
+	op.seq = v.sequence.Add(1)
+	v.records <- record{seq: op.seq, frame: frame, after: after}
+	v.admit.Unlock()
+	return true
 }
 
-func (s *Stream) Response(frame []byte) {
+func (s *Stream) Response(frame []byte, after func()) bool {
 	id := int32(binary.LittleEndian.Uint32(frame[8:]))
 	op := s.pending[id]
 	if op == nil {
-		return
+		return false
 	}
 	delete(s.pending, id)
 	s.finish(op)
-	op.ready = time.Now()
-	op.generation = s.v.invalidations.Load()
 	if s.hook != nil {
-		protocol.ObserveReply(s.hook, op.name, op.ready.Sub(op.start), frame)
+		protocol.ObserveReply(s.hook, op.name, time.Since(op.start), frame)
 	}
 	if !s.v.reserve(len(frame)) {
-		s.v.drop(op)
-		return
+		s.v.lost("oplog_bytes")
+		return s.v.waitForStop(after)
 	}
-	op.reply = bytes.Clone(frame)
-	select {
-	case s.v.queue <- op:
-	default:
-		s.v.drop(op)
-	}
+	s.v.records <- record{seq: op.seq, frame: frame, reply: true, ready: time.Now(), overlap: op.overlap, after: after}
+	return true
 }
 
 func (s *Stream) finish(op *operation) {
-	op.overlap = op.overlap || op.sequence != s.v.sequence.Load()
+	op.overlap = op.overlap || op.epoch != s.v.writeEpoch.Load()
 	if read, _ := protocol.MirrorRead(op.name); !read {
 		s.v.writes.Add(-1)
 	}
@@ -104,7 +109,15 @@ func (s *Stream) finish(op *operation) {
 func (s *Stream) Close() {
 	for _, op := range s.pending {
 		s.finish(op)
-		s.v.drop(op)
+		if s.v.halted() {
+			continue
+		}
+		if read, _ := protocol.MirrorRead(op.name); !read || op.name == "aggregate" {
+			s.v.trip(op.seq, "unconfirmed_primary_write")
+		} else {
+			// Complete the ordering slot without manufacturing a query result.
+			s.v.records <- record{seq: op.seq, reply: true, ready: time.Now()}
+		}
 	}
 	clear(s.pending)
 }
@@ -117,20 +130,29 @@ func (v *Verifier) reserve(n int) bool {
 	return true
 }
 
-func (v *Verifier) release(op *operation) {
-	v.bytes.Add(-int64(len(op.request) + len(op.reply)))
-	v.pending.Add(-1)
-}
-
-func (v *Verifier) lost(name string) {
-	v.invalidations.Add(1)
-	if read, _ := protocol.MirrorRead(name); !read || name == "aggregate" {
-		v.gap.Store(true)
-	}
+func (v *Verifier) lost(reason string) {
 	v.dropped.Add(1)
+	v.trip(0, reason)
 }
 
-func (v *Verifier) drop(op *operation) {
-	v.lost(op.name)
-	v.release(op)
+// A notification is only a wakeup. The durable log is the sole replay queue.
+// Two slots per admitted operation cover one intent and one completion.
+func (v *Verifier) recordLoop() {
+	for e := range v.records {
+		if err := v.log.append(e); err != nil {
+			v.trip(e.seq, "oplog_commit")
+		} else if e.reply {
+			v.wake()
+		}
+		if e.after != nil && !v.waitForStop(e.after) {
+			e.after()
+		}
+	}
+}
+
+func (v *Verifier) wake() {
+	select {
+	case v.ready <- struct{}{}:
+	default:
+	}
 }

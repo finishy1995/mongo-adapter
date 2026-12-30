@@ -3,3 +3,5 @@
 .vscode/
 /mongo-adapter
 /coverage.out
+
+/.mongo-adapter/

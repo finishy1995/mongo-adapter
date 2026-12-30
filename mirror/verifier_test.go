@@ -45,20 +45,39 @@ func command(name string, extra ...bson.E) bson.Raw {
 
 func count(n int) bson.Raw { return raw(bson.M{"ok": 1, "n": n}) }
 
+func testVerifier(t *testing.T, cfg Config, exec executeFunc) *Verifier {
+	t.Helper()
+	if cfg.OplogDir == "" {
+		cfg.OplogDir = t.TempDir()
+	}
+	v, err := openVerifier(cfg, "test-target")
+	if err != nil {
+		t.Fatal(err)
+	}
+	v.start(exec, nil)
+	return v
+}
+
+// Emulate the relay's callback and buffer lifetime. Release each frame only
+// after the log writer has made it durable.
+func transfer(send func([]byte, func()) bool, frame []byte) {
+	done := make(chan struct{})
+	if send(frame, func() { close(done) }) {
+		<-done
+	}
+	clear(frame)
+}
+
 func submit(s *Stream, id int32, cmd, result bson.Raw) {
-	request := msg(id, cmd, false)
-	s.Request(request)
-	clear(request) // simulate gnet buffer reuse
-	response := msg(id, result, true)
-	s.Response(response)
-	clear(response)
+	transfer(s.Request, msg(id, cmd, false))
+	transfer(s.Response, msg(id, result, true))
 }
 
 func TestReadRecheckBlocksLaterOpsAcrossSockets(t *testing.T) {
 	for _, recoverable := range []bool{true, false} {
 		synctest.Test(t, func(t *testing.T) {
 			var calls []string
-			v := newVerifier(testConfig(), func(ctx context.Context, cmd protocol.MirrorCommand) (bson.Raw, bool, error) {
+			v := testVerifier(t, testConfig(), func(ctx context.Context, cmd protocol.MirrorCommand) (bson.Raw, bool, error) {
 				calls = append(calls, cmd.Name)
 				switch len(calls) {
 				case 1:
@@ -87,6 +106,12 @@ func TestReadRecheckBlocksLaterOpsAcrossSockets(t *testing.T) {
 			time.Sleep(time.Nanosecond)
 			synctest.Wait()
 			got := v.Stats()
+			if !recoverable {
+				if !slices.Equal(calls, []string{"insert", "count", "count"}) || got.Different != 1 || !got.Gap || got.Checkpoint != 1 || got.Pending != 2 {
+					t.Fatalf("unresolved mismatch did not stop the log: %v %+v", calls, got)
+				}
+				return
+			}
 			if !slices.Equal(calls, []string{"insert", "count", "count", "update"}) || got.Matched != 2 ||
 				got.Recovered+got.Different != 1 || (got.Recovered == 1) != recoverable || got.Pending != 0 || got.Bytes != 0 {
 				t.Fatalf("unexpected calls or outcome: %v %+v", calls, got)
@@ -98,7 +123,7 @@ func TestReadRecheckBlocksLaterOpsAcrossSockets(t *testing.T) {
 func TestTransportRetryAndAmbiguousWrite(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var calls []string
-		v := newVerifier(testConfig(), func(ctx context.Context, cmd protocol.MirrorCommand) (bson.Raw, bool, error) {
+		v := testVerifier(t, testConfig(), func(ctx context.Context, cmd protocol.MirrorCommand) (bson.Raw, bool, error) {
 			calls = append(calls, cmd.Name)
 			switch len(calls) {
 			case 1:
@@ -117,16 +142,20 @@ func TestTransportRetryAndAmbiguousWrite(t *testing.T) {
 		if v.Stats().Pending != 3 {
 			t.Fatal("later operation overtook a retry")
 		}
+		snapshot := &Verifier{}
+		if err := v.log.restore(snapshot); err != nil || snapshot.halted() || snapshot.Stats().Pending != 3 {
+			t.Fatalf("known pre-dispatch failure fenced during backoff: %v %+v", err, snapshot.Stats())
+		}
 		time.Sleep(time.Second)
 		synctest.Wait()
-		if v.Stats().Pending != 1 || v.Stats().CircuitBreaks != 1 {
-			t.Fatalf("retry order or cooldown: %+v", v.Stats())
+		if v.Stats().Pending != 2 || v.Stats().CircuitBreaks != 1 {
+			t.Fatalf("retry order or stop: %+v", v.Stats())
 		}
 		time.Sleep(5 * time.Second)
 		synctest.Wait()
 		got := v.Stats()
-		if !slices.Equal(calls, []string{"insert", "insert", "update", "delete"}) ||
-			got.Uncertain != 1 || got.Matched != 2 || got.Retries != 1 || !got.Gap {
+		if !slices.Equal(calls, []string{"insert", "insert", "update"}) ||
+			got.Uncertain != 1 || got.Matched != 1 || got.Retries != 1 || !got.Gap {
 			t.Fatalf("ambiguous write retried or not reported: %v %+v", calls, got)
 		}
 	})
@@ -136,7 +165,7 @@ func TestTimeoutRetryExhaustedAndShutdown(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cfg := testConfig()
 		cfg.Timeout = time.Second
-		v := newVerifier(cfg, func(ctx context.Context, cmd protocol.MirrorCommand) (bson.Raw, bool, error) {
+		v := testVerifier(t, cfg, func(ctx context.Context, cmd protocol.MirrorCommand) (bson.Raw, bool, error) {
 			<-ctx.Done()
 			return nil, true, ctx.Err()
 		})
@@ -148,40 +177,48 @@ func TestTimeoutRetryExhaustedAndShutdown(t *testing.T) {
 		when := time.Now()
 		v.Close()
 		got := v.Stats()
-		if time.Since(when) != 0 || got.Retries != 2 || got.Failed != 1 || got.Dropped != 1 ||
-			got.Different != 0 || got.Pending != 0 || got.Bytes != 0 || !got.Gap {
+		if time.Since(when) != 0 || got.Retries != 2 || got.Failed != 1 || got.Dropped != 0 ||
+			got.Different != 0 || got.Pending != 2 || got.Bytes == 0 || !got.Gap {
 			t.Fatalf("unexpected timeout, retry or cleanup: %+v", got)
 		}
 	})
 }
 
-func TestMemoryBoundAndSkippedAuth(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+func TestOplogLimitsAndSkippedAuth(t *testing.T) {
+	for _, limit := range []string{"oplog_capacity", "oplog_bytes"} {
 		cfg := testConfig()
+		cfg.OplogDir = t.TempDir()
 		cfg.Capacity = 2
 		cfg.MaxBytes = 200
-		v := newVerifier(cfg, func(context.Context, protocol.MirrorCommand) (bson.Raw, bool, error) {
+		v := testVerifier(t, cfg, func(context.Context, protocol.MirrorCommand) (bson.Raw, bool, error) {
 			t.Error("unexpected replay")
 			return nil, false, nil
 		})
-		defer v.Close()
 		s := v.NewStream(nil)
-		for _, name := range []string{"isMaster", "saslStart", "authenticate", "ping", "dropDatabase"} {
-			s.Request(msg(4, command(name), false))
+		for _, name := range []string{"isMaster", "saslStart", "authenticate", "ping"} {
+			transfer(s.Request, msg(4, command(name), false))
 		}
-		if len(s.pending) != 0 || v.Stats().Bytes != 0 {
+		if len(s.pending) != 0 || v.Stats().Bytes != 0 || v.Stats().Sequence != 0 {
 			t.Fatal("retained control or auth requests")
 		}
-		s.Request(msg(1, command("insert"), false))
-		s.Request(msg(2, command("count"), false))
-		s.Request(msg(3, command("find"), false))
-		s.Response(msg(1, raw(bson.M{"ok": 1, "pad": make([]byte, 250)}), true))
-		s.Request(msg(4, command("insert", bson.E{Key: "pad", Value: make([]byte, 300)}), false))
+		transfer(s.Request, msg(1, command("insert"), false))
+		transfer(s.Request, msg(2, command("count"), false))
+		if limit == "oplog_capacity" {
+			transfer(s.Request, msg(3, command("find"), false))
+		} else {
+			transfer(s.Response, msg(1, raw(bson.M{"ok": 1, "pad": make([]byte, 250)}), true))
+		}
 		s.Close()
-		if got := v.Stats(); got.Pending != 0 || got.Bytes != 0 || got.Dropped != 4 || !got.Gap || v.writes.Load() != 0 {
+		v.Close()
+		if got := v.Stats(); got.StopReason != limit || got.Dropped != 1 || !got.Gap || v.writes.Load() != 0 {
 			t.Fatalf("bad accounting: %+v", got)
 		}
-	})
+		restarted := testVerifier(t, cfg, nil)
+		restarted.Close()
+		if got := restarted.Stats(); got.StopReason != limit || got.Pending != 2 || got.Sequence != 2 || got.Checkpoint != 0 {
+			t.Fatalf("limit stop or previously admitted work lost on restart: %+v", got)
+		}
+	}
 }
 
 func batch(id int64, field string, values ...int) bson.Raw {
@@ -199,7 +236,7 @@ func more(id int64) bson.Raw {
 func TestCursorAcrossSocketsAndInterruptedScans(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var calls []string
-		v := newVerifier(testConfig(), func(ctx context.Context, cmd protocol.MirrorCommand) (bson.Raw, bool, error) {
+		v := testVerifier(t, testConfig(), func(ctx context.Context, cmd protocol.MirrorCommand) (bson.Raw, bool, error) {
 			calls = append(calls, cmd.Name)
 			if cmd.Name == "delete" {
 				return count(1), true, nil
@@ -231,7 +268,7 @@ func TestPointReadDriftAndOverlappingWrite(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cfg := testConfig()
 		cfg.Lag = 2 * time.Second
-		v := newVerifier(cfg, func(ctx context.Context, cmd protocol.MirrorCommand) (bson.Raw, bool, error) {
+		v := testVerifier(t, cfg, func(ctx context.Context, cmd protocol.MirrorCommand) (bson.Raw, bool, error) {
 			if cmd.Name == "find" {
 				return batch(0, "firstBatch"), true, nil
 			}
@@ -239,18 +276,27 @@ func TestPointReadDriftAndOverlappingWrite(t *testing.T) {
 		})
 		defer v.Close()
 		s := v.NewStream(nil)
-		s.Request(msg(1, command("update"), false))
+		transfer(s.Request, msg(1, command("update"), false))
 		submit(s, 2, command("count"), count(1))
-		s.Response(msg(1, count(0), true))
+		transfer(s.Response, msg(1, count(0), true))
 		time.Sleep(3 * time.Second)
 		synctest.Wait()
-		if got := v.Stats(); got.Suspect != 1 || got.Different != 0 || got.Gap {
+		if got := v.Stats(); got.Suspect != 1 || got.Different != 0 || !got.Gap {
 			t.Fatalf("concurrent read misclassified: %+v", got)
 		}
+	})
+	synctest.Test(t, func(t *testing.T) {
+		cfg := testConfig()
+		cfg.Lag = 2 * time.Second
+		v := testVerifier(t, cfg, func(context.Context, protocol.MirrorCommand) (bson.Raw, bool, error) {
+			return batch(0, "firstBatch"), true, nil
+		})
+		defer v.Close()
+		s := v.NewStream(nil)
 		submit(s, 3, command("find", bson.E{Key: "filter", Value: bson.M{"_id": 1}}), batch(0, "firstBatch", 1))
 		time.Sleep(3 * time.Second)
 		synctest.Wait()
-		if got := v.Stats(); got.Suspect != 2 || got.Drift != 1 || got.Rechecks != 2 || !got.Gap {
+		if got := v.Stats(); got.Suspect != 1 || got.Drift != 1 || got.Rechecks != 1 || !got.Gap {
 			t.Fatalf("drift not separated: %+v", got)
 		}
 	})

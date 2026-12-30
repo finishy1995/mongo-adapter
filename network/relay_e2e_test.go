@@ -57,6 +57,80 @@ func fetchAll(t *testing.T, coll *mongo.Collection) []bson.M {
 	return docs
 }
 
+func TestMirrorRestart(t *testing.T) {
+	src, primary, _ := disposableMongo(t, "4.0")
+	dst, shadow, targetID := disposableMongo(t, "8.0")
+	dir := t.TempDir()
+	key := bson.M{"_id": 1}
+	collection := func(c *mongo.Client) *mongo.Collection { return c.Database("shop").Collection("restart") }
+	paused := false
+	defer func() {
+		if paused {
+			docker(t, "unpause", targetID)
+		}
+	}()
+	if !t.Run("pending", func(t *testing.T) {
+		r := startRelayAt(t, src, dst, dir)
+		coll := collection(connectTestClient(t, r.addr))
+		if _, err := coll.InsertOne(t.Context(), bson.M{"_id": 1, "n": 2}); err != nil {
+			t.Fatal(err)
+		}
+		waitStats(t, r.Mirror, func(s mirror.Stats) bool { return s.Checkpoint == 1 })
+		docker(t, "pause", targetID)
+		paused = true
+		// Leave a read in flight so neither non-idempotent write can start.
+		if err := coll.FindOne(t.Context(), key).Err(); err != nil {
+			t.Fatal(err)
+		}
+		for _, op := range []bson.M{{"$inc": bson.M{"n": 1}}, {"$mul": bson.M{"n": 4}}} {
+			if _, err := coll.UpdateOne(t.Context(), key, op); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := r.Mirror.Stats(); got.Sequence != 4 || got.Checkpoint != 1 || got.Pending != 3 || got.Gap {
+			t.Fatalf("unexpected backlog: %+v", got)
+		}
+	}) {
+		return
+	}
+	docker(t, "unpause", targetID)
+	paused = false
+	if !t.Run("resume", func(t *testing.T) {
+		r := startRelayAt(t, src, dst, dir)
+		got := waitStats(t, r.Mirror, func(s mirror.Stats) bool { return s.Gap || s.Checkpoint == 4 && s.Pending == 0 })
+		if got.Gap || got.Matched != 3 || got.Bytes != 0 {
+			t.Fatalf("restart did not drain log: %+v", got)
+		}
+		for _, c := range []*mongo.Client{primary, shadow} {
+			if err := collection(c).FindOne(t.Context(), bson.M{"_id": 1, "n": 12}).Err(); err != nil {
+				t.Fatalf("expected (2+1)*4 on both servers: %v", err)
+			}
+		}
+		t.Logf("after reopening pending log: %+v", got)
+		if _, err := collection(shadow).DeleteOne(t.Context(), key); err != nil {
+			t.Fatal(err)
+		}
+		if err := collection(connectTestClient(t, r.addr)).FindOne(t.Context(), key).Err(); err != nil {
+			t.Fatal(err)
+		}
+		waitStats(t, r.Mirror, func(s mirror.Stats) bool { return s.Gap && s.Drift == 1 })
+	}) {
+		return
+	}
+	t.Run("still_disconnected", func(t *testing.T) {
+		r := startRelayAt(t, src, dst, dir)
+		if _, err := collection(connectTestClient(t, r.addr)).InsertOne(t.Context(), bson.M{"_id": 2}); err != nil {
+			t.Fatal(err)
+		}
+		if got := r.Mirror.Stats(); got.StopReason != "unresolved_result_count" || got.Sequence != 5 || got.Checkpoint != 4 {
+			t.Fatalf("stale target was reopened: %+v", got)
+		}
+		if err := collection(shadow).FindOne(t.Context(), bson.M{"_id": 2}).Err(); err != mongo.ErrNoDocuments {
+			t.Fatalf("unexpected post-restart target write: %v", err)
+		}
+	})
+}
+
 // Both servers belong to the current subtest, with tmpfs and random loopback
 // ports. Never accept an existing MongoDB address from flags or environment.
 func TestMirrorMatrix(t *testing.T) {
@@ -152,7 +226,7 @@ func TestMirrorMatrix(t *testing.T) {
 
 			// A genuine server-version difference. BSON undefined matches a
 			// null equality on the old releases but no longer on 8.0.
-			if _, err := coll.InsertOne(ctx, bson.M{"_id": 90, "field": primitive.Undefined{}}); err != nil {
+			if _, err := coll.InsertOne(ctx, bson.M{"_id": 90, "field": primitive.Undefined{}, "size": bson.M{"h": 1, "w": 2}}); err != nil {
 				t.Fatal(err)
 			}
 			waitStats(t, r.Mirror, func(s mirror.Stats) bool { return s.Matched == 11+concurrent })
@@ -175,7 +249,7 @@ func TestMirrorMatrix(t *testing.T) {
 				t.Fatalf("queued insert overtook recheck: %v", err)
 			}
 			got = waitStats(t, r.Mirror, func(s mirror.Stats) bool { return s.Pending == 0 && s.Matched == 12+concurrent })
-			if got.Different != 1 || got.Rechecks != 1 || time.Since(started) < 900*time.Millisecond {
+			if got.Different != 1 || got.Repaired != 1 || got.Gap || got.Rechecks != 1 || time.Since(started) < 900*time.Millisecond {
 				t.Fatalf("missing secondary confirmation: %+v", got)
 			}
 
@@ -194,17 +268,55 @@ func TestMirrorMatrix(t *testing.T) {
 			if got.Different != 1 || got.Suspect != 0 {
 				t.Fatalf("transient mismatch not recovered: %+v", got)
 			}
-			if _, err := other.DeleteOne(ctx, bson.M{"_id": 1}); err != nil {
+			// The source matched a legacy BSON undefined. Replay on 8.0 is
+			// a zero-match and only the _id-restricted correction can mutate.
+			res, err := coll.UpdateOne(ctx, bson.M{"_id": 90, "field": nil}, bson.M{"$inc": bson.M{"counter": 1}})
+			if err != nil || res.ModifiedCount != 1 {
+				t.Fatalf("legacy update: %+v %v", res, err)
+			}
+			got = waitStats(t, r.Mirror, func(s mirror.Stats) bool { return s.Pending == 0 || s.Gap })
+			if got.Repaired != 2 || got.Gap {
+				t.Fatalf("missed safe write correction: %+v", got)
+			}
+			if err := other.FindOne(ctx, bson.M{"_id": 90, "counter": 1}).Err(); err != nil {
 				t.Fatal(err)
 			}
-			if err := coll.FindOne(ctx, bson.M{"_id": 1}).Err(); err != nil {
+			repairs := int64(2)
+			if version != "4.4" {
+				projection := bson.D{{Key: "size", Value: 1}, {Key: "size.h", Value: 1}}
+				if err := coll.FindOne(ctx, bson.M{"_id": 90}, options.FindOne().SetProjection(projection)).Err(); err != nil {
+					t.Fatal(err)
+				}
+				repairs++
+				got = waitStats(t, r.Mirror, func(s mirror.Stats) bool { return s.Pending == 0 || s.Gap })
+				if got.Repaired != repairs || got.Gap {
+					t.Fatalf("projection repair: %+v", got)
+				}
+			}
+			filter := bson.M{"_id": 90, "field": nil}
+			if err := coll.FindOneAndUpdate(ctx, filter, bson.M{"$inc": bson.M{"counter": 1}}).Err(); err != nil {
 				t.Fatal(err)
 			}
-			got = waitStats(t, r.Mirror, func(s mirror.Stats) bool { return s.Drift == 1 })
-			if !got.Gap || got.Suspect != 1 || got.Different != 1 {
-				t.Fatalf("missed drift: %+v", got)
+			repairs++
+			got = waitStats(t, r.Mirror, func(s mirror.Stats) bool { return s.Pending == 0 || s.Gap })
+			if got.Repaired != repairs || got.Gap {
+				t.Fatalf("findAndModify correction: %+v", got)
 			}
-			t.Logf("persistent server difference, transient difference, injected drift: %+v", got)
+			if err := other.FindOne(ctx, bson.M{"_id": 90, "counter": 2}).Err(); err != nil {
+				t.Fatalf("unexpected count after findAndModify correction: %v", err)
+			}
+			if result, err := coll.DeleteOne(ctx, filter); err != nil || result.DeletedCount != 1 {
+				t.Fatalf("legacy delete: %+v %v", result, err)
+			}
+			repairs++
+			got = waitStats(t, r.Mirror, func(s mirror.Stats) bool { return s.Pending == 0 || s.Gap })
+			if got.Repaired != repairs || got.Gap {
+				t.Fatalf("delete correction: %+v", got)
+			}
+			if err := other.FindOne(ctx, bson.M{"_id": 90}).Err(); err != mongo.ErrNoDocuments {
+				t.Fatalf("expected repaired delete: %v", err)
+			}
+			t.Logf("known command differences and verified repairs: %+v", got)
 
 			// A primary can accept document sequences beyond RunCommand's
 			// single-BSON limit. The duplicate falls in a later chunk.
@@ -241,6 +353,32 @@ func TestMirrorMatrix(t *testing.T) {
 				t.Fatalf("target did not catch up after resume: %+v", got)
 			}
 			t.Logf("after target resumed: %+v", got)
+			// Unrecognized persistent differences quarantine the target. Verify
+			// that later writes reach only the primary.
+			if _, err := other.DeleteOne(ctx, bson.M{"_id": 1}); err != nil {
+				t.Fatal(err)
+			}
+			if err := coll.FindOne(ctx, bson.M{"_id": 1}).Err(); err != nil {
+				t.Fatal(err)
+			}
+			got = waitStats(t, r.Mirror, func(s mirror.Stats) bool { return s.Drift == 1 && s.Gap })
+			if !got.Gap || got.Suspect != 1 || got.Different != repairs {
+				t.Fatalf("missed drift: %+v", got)
+			}
+			t.Logf("persistent server difference, transient difference, injected drift: %+v", got)
+
+			if _, err := coll.InsertOne(ctx, bson.M{"_id": 101}); err != nil {
+				t.Fatal(err)
+			}
+			if err := primary.Database("shop").Collection("items").FindOne(ctx, bson.M{"_id": 101}).Err(); err != nil {
+				t.Fatal(err)
+			}
+			if err := other.FindOne(ctx, bson.M{"_id": 101}).Err(); err != mongo.ErrNoDocuments {
+				t.Fatalf("unexpected post-stop target write: %v", err)
+			}
+			if r.Mirror.Stats().Sequence != got.Sequence {
+				t.Fatal("accepted new operations on a fenced target")
+			}
 		})
 	}
 }
