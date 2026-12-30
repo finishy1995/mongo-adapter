@@ -38,3 +38,17 @@ jobs:
           cache-dependency-path: go.sum
       - name: Run PyMongo CRUD through the adapter against MongoDB 8.0
         run: go test -tags=e2e -race -count=1 -timeout=25m -v -run '^TestPyMongoCRUD$' ./network
+
+  mirror:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Verify four standalone primary versions against MongoDB 8.0
+        run: go test -tags=e2e -race -count=1 -timeout=10m -v -run '^TestMirrorMatrix$' ./network

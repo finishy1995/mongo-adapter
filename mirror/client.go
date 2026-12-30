@@ -1,0 +1,89 @@
+package mirror
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"sync/atomic"
+	"time"
+
+	"finishy1995/mongo-adapter/protocol"
+
+	"go.mongodb.org/mongo-driver/bson"
+	bsonv2 "go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/event"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
+)
+
+type startedKey struct{}
+
+type executeFunc func(ctx context.Context, cmd protocol.MirrorCommand) (reply bson.Raw, started bool, err error)
+
+// Connect uses the v2 SDK exclusively on the target. The driver chooses its
+// own session, wire version, authentication and topology. Do not ping here:
+// the primary must be usable while the target is offline.
+func Connect(uri string, cfg Config) (*Verifier, error) {
+	monitor := &event.CommandMonitor{Started: func(ctx context.Context, _ *event.CommandStartedEvent) {
+		if started, ok := ctx.Value(startedKey{}).(*atomic.Bool); ok {
+			started.Store(true)
+		}
+	}}
+	opts := options.Client().ApplyURI(uri).SetRetryReads(false).SetRetryWrites(false).SetMonitor(monitor)
+	client, err := mongo.Connect(opts)
+	if err != nil {
+		return nil, errors.New("cannot initialize mirror client, check -mirror-uri")
+	}
+	v := newVerifier(cfg, executor(client))
+	v.disconnect = client.Disconnect
+	return v, nil
+}
+
+func executor(client *mongo.Client) executeFunc {
+	return func(ctx context.Context, cmd protocol.MirrorCommand) (bson.Raw, bool, error) {
+		var started atomic.Bool
+		ctx = context.WithValue(ctx, startedKey{}, &started)
+		db := client.Database(cmd.Database)
+		if cmd.Name == "find" || cmd.Name == "aggregate" {
+			raw, err := readCursor(ctx, db, cmd)
+			var serverErr mongo.CommandError
+			if errors.As(err, &serverErr) && len(serverErr.Raw) > 0 {
+				return bson.Raw(serverErr.Raw), started.Load(), nil
+			}
+			return raw, started.Load(), err
+		}
+		raw, err := db.RunCommand(ctx, bsonv2.Raw(cmd.BSON)).Raw()
+		if len(raw) != 0 {
+			// Server errors also have a BSON reply and must be compared.
+			return bson.Raw(raw), started.Load(), nil
+		}
+		return nil, started.Load(), err
+	}
+}
+
+// Let the v2 driver own getMore, session affinity and killCursors. The two
+// deployments can use unrelated cursor IDs and completely different batches.
+func readCursor(ctx context.Context, db *mongo.Database, cmd protocol.MirrorCommand) (bson.Raw, error) {
+	cursor, err := db.RunCommandCursor(ctx, bsonv2.Raw(cmd.BSON))
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+		defer cancel()
+		_ = cursor.Close(cleanup)
+	}()
+	var size int
+	docs := make([]bson.Raw, 0)
+	for cursor.Next(ctx) {
+		size += len(cursor.Current) + 24
+		if size > maxResultSize {
+			return nil, errLargeCursor
+		}
+		docs = append(docs, bytes.Clone(cursor.Current))
+	}
+	if err := cursor.Err(); err != nil {
+		return nil, err
+	}
+	return cursorReply(docs)
+}

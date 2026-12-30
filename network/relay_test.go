@@ -1,0 +1,180 @@
+//go:build unix
+
+package network
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"io"
+	"net"
+	"testing"
+	"time"
+
+	"finishy1995/mongo-adapter/mirror"
+	"finishy1995/mongo-adapter/protocol"
+
+	"github.com/panjf2000/gnet/v2"
+	"go.mongodb.org/mongo-driver/bson"
+)
+
+type testRelay struct {
+	*Relay
+	eng   gnet.Engine
+	addr  string
+	err   error
+	ready chan struct{}
+}
+
+func (r *testRelay) OnBoot(eng gnet.Engine) gnet.Action {
+	r.eng = eng
+	r.addr, r.err = listenerAddress(eng)
+	close(r.ready)
+	if r.err != nil {
+		return gnet.Shutdown
+	}
+	return gnet.None
+}
+
+func startRelay(t *testing.T, primary, target string) *testRelay {
+	t.Helper()
+	v, err := mirror.Connect("mongodb://"+target+"/?directConnection=true", mirror.Config{
+		Capacity: 256, MaxBytes: 128 << 20, Timeout: 5 * time.Second, Retries: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(v.Close)
+	r := &testRelay{Relay: &Relay{Primary: primary, Mirror: v}, ready: make(chan struct{})}
+	done := make(chan error, 1)
+	go func() { done <- gnet.Run(r, "tcp4://127.0.0.1:0") }()
+	select {
+	case <-r.ready:
+		if r.err != nil {
+			t.Fatal(r.err)
+		}
+	case err := <-done:
+		t.Fatalf("relay exited early: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("relay startup timeout")
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := r.eng.Stop(ctx); err != nil {
+			t.Error(err)
+		}
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Error(err)
+			}
+		case <-ctx.Done():
+			t.Error("relay did not stop")
+		}
+	})
+	return r
+}
+
+func listenTest(t *testing.T) *net.TCPListener {
+	t.Helper()
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	return ln.(*net.TCPListener)
+}
+
+func relayMessage(t *testing.T, id, responseTo uint32, doc bson.D) []byte {
+	t.Helper()
+	raw, err := bson.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := make([]byte, 21)
+	binary.LittleEndian.PutUint32(p, uint32(len(p)+len(raw)))
+	binary.LittleEndian.PutUint32(p[4:], id)
+	binary.LittleEndian.PutUint32(p[8:], responseTo)
+	binary.LittleEndian.PutUint32(p[12:], uint32(protocol.OP_MSG))
+	return append(p, raw...)
+}
+
+func sendAndCheck(t *testing.T, from, to net.Conn, data []byte) {
+	t.Helper()
+	for _, part := range [][]byte{data[:11], data[11:]} {
+		if n, err := from.Write(part); err != nil || n != len(part) {
+			t.Fatalf("write %d: %v", n, err)
+		}
+	}
+	got := make([]byte, len(data))
+	if _, err := io.ReadFull(to, got); err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("changed wire bytes or closed connection: %v", err)
+	}
+}
+
+func waitStats(t *testing.T, v *mirror.Verifier, ready func(mirror.Stats) bool) mirror.Stats {
+	t.Helper()
+	for deadline := time.Now().Add(12 * time.Second); time.Now().Before(deadline); {
+		got := v.Stats()
+		if ready(got) {
+			return got
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("mirror did not reach expected state: %+v", v.Stats())
+	return mirror.Stats{}
+}
+
+func TestRawRelay(t *testing.T) {
+	for _, offline := range []bool{false, true} {
+		name := "mock_target"
+		if offline {
+			name = "stalled_target"
+		}
+		t.Run(name, func(t *testing.T) {
+			ln := listenTest(t)
+			var target string
+			if offline {
+				target = listenTest(t).Addr().String()
+			} else {
+				target = startMockAdapter(t)
+			}
+			r := startRelay(t, ln.Addr().String(), target)
+			client, err := net.DialTimeout("tcp4", r.addr, 2*time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+			deadline := time.Now().Add(3 * time.Second)
+			_ = client.SetDeadline(deadline)
+			_ = ln.SetDeadline(deadline)
+			src, err := ln.Accept()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer src.Close()
+			_ = src.SetDeadline(deadline)
+			// Pipeline auth, a mirrored operation, and another command. Reply
+			// IDs differ from request IDs and acknowledgements arrive reversed.
+			auth := relayMessage(t, 21, 0, bson.D{{Key: "saslStart", Value: 1}, {Key: "payload", Value: "never mirror"}})
+			request := relayMessage(t, 22, 0, bson.D{{Key: "count", Value: "items"}, {Key: "$db", Value: "shop"}, {Key: "lsid", Value: bson.M{"id": "source"}}})
+			response := relayMessage(t, 100, 22, bson.D{{Key: "ok", Value: 1}, {Key: "n", Value: 7}})
+			sendAndCheck(t, client, src, bytes.Join([][]byte{auth, request, ping(t, 23)}, nil))
+			sendAndCheck(t, src, client, bytes.Join([][]byte{relayMessage(t, 81, 23, bson.D{{Key: "ok", Value: 1}}), response}, nil))
+			// Even an unsupported opcode or a stalled shadow must not alter the primary stream.
+			unknown := ping(t, 24)
+			binary.LittleEndian.PutUint32(unknown[12:], 2012)
+			sendAndCheck(t, client, src, unknown)
+			sendAndCheck(t, src, client, relayMessage(t, 101, 24, bson.D{{Key: "ok", Value: 0}, {Key: "code", Value: 42}}))
+			if !offline {
+				got := waitStats(t, r.Mirror, func(s mirror.Stats) bool { return s.Pending == 0 && s.Matched == 1 })
+				if got.Rechecks != 0 || got.Failed != 0 {
+					t.Fatalf("unexpected stats: %+v", got)
+				}
+			} else if r.Mirror.Stats().Pending != 1 {
+				t.Fatal("expected a pending verification while the primary remained responsive")
+			}
+		})
+	}
+}

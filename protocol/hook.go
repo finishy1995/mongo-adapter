@@ -35,6 +35,10 @@ func commandSucceeded(result bson.Raw) bool {
 	if n, ok := result.Lookup("nErrors").AsInt64OK(); ok && n > 0 {
 		return false
 	}
+	return commandOK(result)
+}
+
+func commandOK(result bson.Raw) bool {
 	ok := result.Lookup("ok")
 	if b, valid := ok.BooleanOK(); valid {
 		return b
@@ -44,4 +48,9 @@ func commandSucceeded(result bson.Raw) bool {
 	}
 	n, valid := ok.AsInt64OK()
 	return valid && n == 1
+}
+
+// ObserveReply emits only the value snapshot for raw primary traffic.
+func ObserveReply(hook Hook, name string, duration time.Duration, frame []byte) {
+	runHook(hook, RequestEvent{Command: name, Duration: duration, Success: commandSucceeded(ReplyDocument(frame, false))})
 }

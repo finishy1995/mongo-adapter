@@ -1,10 +1,10 @@
 # mongo-adapter
 
-A Go proxy for MongoDB command traffic. It accepts plain TCP from trusted clients and uses the MongoDB Go driver for the upstream connection, including TLS and credentials configured in the URI.
+A Go proxy for MongoDB command traffic. The default mode translates commands through the MongoDB Go driver. Optional [mirror mode](#mirror-mode) forwards the original wire traffic to a primary and checks a copy against an independent MongoDB deployment.
 
-## Run
+## Run in translation mode
 
-With Go 1.24+ and a MongoDB server on port 27017, run the adapter on a different port.
+With Go 1.25+ and a MongoDB server on port 27017, run the adapter on a different port.
 
 ```sh
 go build -o mongo-adapter .
@@ -24,7 +24,47 @@ Connect clients to `mongodb://127.0.0.1:37017/?directConnection=true`. Keep the 
 
 Metrics log at INFO once per active second. `status` reports request count, success rate and latency. `tps` counts successful `find`, `insert`, `update` and `delete` commands.
 
-## Compatibility and tests
+## Mirror mode
+
+Use a trusted, private listener and an **isolated, disposable target**. Seed the target with matching data, indexes, collation and validators before routing traffic. Keep all relevant writers on this route. The target must have no production consumers, triggers or downstream side effects. Use a separate target identity with only the permissions needed for the selected data. Never point both URIs at the same deployment, even through aliases.
+
+```sh
+go build -o mongo-adapter .
+./mongo-adapter -listen=127.0.0.1:37017 \
+  -uri='mongodb://127.0.0.1:27017' \
+  -mirror-uri='mongodb://127.0.0.1:47017/?directConnection=true'
+```
+
+Connect the application directly to `127.0.0.1:37017`. Each client gets a dedicated plain TCP connection to the specified primary. The primary URI accepts one host and port, no credentials, and optionally `/?directConnection=true`. The relay preserves handshakes, original request IDs, `responseTo`, ordered BSON, and errors. Only primary replies reach the client. Clients must stay on the relay because discovery can direct them to other hosts. `-expose` applies only in translation mode. The shadow uses Go Driver v2.11.0 and its own sessions.
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `-mirror-uri` | Off | Enable replay to a separate target |
+| `-mirror-queue` | 4096 | Maximum outstanding operations across sockets, including requests awaiting primary replies |
+| `-mirror-bytes` | 134217728 | Budget in bytes for owned request and reply frames plus retained cursor data |
+| `-mirror-lag` | 0s | Minimum estimated lag for the second read |
+| `-mirror-timeout` | 10s | Per-attempt SDK timeout |
+| `-mirror-retries` | 2 | Extra attempts for read failures and writes known to have failed before dispatch |
+
+A single worker replays in primary reply order. On a read mismatch, the worker waits **max(measured lag, configured lag) + 1 second** and repeats the same query once against the target. Measured lag runs from receipt of the primary reply to the start of verification. The comparison uses the saved primary result. Later operations, including other sockets' writes, stay queued through the recheck. Transport retries use 1, 2, 4, then 8 second delays, capped at 8 seconds. An exhausted operation or an ambiguous write pauses the worker for five seconds. A possibly dispatched write is never retried blindly.
+
+The queue is bounded and in memory. Saturation drops mirror work only. Repeated mismatches can build a backlog. A restart loses unprocessed traffic. Waiting alone cannot fix missing writes. Realign the target and start a fresh verification window after a gap. No automatic seeding, oplog capture, repair, or failover is performed.
+
+### Verification scope
+
+- Replay acknowledged `insert`, `update`, `delete`, `findAndModify`, `find`, `count`, `distinct` and selected finite read-only `aggregate` pipelines. Large document sequences are split for the SDK, preserving ordered stop behavior and original operation indexes. Compare write counts, modification counts, upsert IDs, returned values, error indexes and codes.
+- Join primary cursor batches across sockets before executing the full query on the target. The SDK manages target cursor IDs and batches independently. Compare BSON types, values, document field order and multiplicity. Compare result order for sorts containing `_id`. Skip unstable pages. A cursor interrupted by a relevant write, missing batch, kill, expiry or budget limit cannot count as a match. The worker retains up to 256 open scans, expires idle scans after five minutes and limits a collected result to 32 MiB including per-document overhead.
+- Forward other traffic unchanged to the primary. The verifier skips control commands, source rejections, transaction and retryable-write metadata, unacknowledged writes, compressed traffic, unsupported flags, cross-cluster read timestamps, streaming queries and unsupported pipelines such as `$out` and `$merge`. Disable wire compression for a useful verification run. Keep the target free of independent writers.
+- Every five seconds `[MIRROR]` reports counts, retained bytes and last verification lag. `matched` is first-pass agreement, `recovered` is agreement on recheck, `different` is an observed mismatch and `suspect` flags overlap or possible state divergence. `drift` is a subset of suspect results for persistent full-document point-read differences. `uncertain` is a subset of failed operations. Inspect `skipped`, `dropped`, `failed`, `gap`, retries and backlog separately. A difference alone cannot establish the cause. The optional status and TPS plugins observe captured primary commands.
+- The primary reply order can differ from concurrent commit order. Point-read drift detection covers observed documents only. The relay does not provide atomic dual writes, snapshot isolation across deployments or proof that the original client can connect directly to the target.
+
+See [four-version acceptance results](e2e/MIRROR.md). To repeat the disposable standalone matrix, run the following command on Unix with Docker.
+
+```sh
+go test -tags=e2e -race -count=1 -timeout=10m -v -run '^TestMirrorMatrix$' ./network
+```
+
+## Translation mode compatibility and tests
 
 The adapter accepts `OP_QUERY` commands on `<db>.$cmd` and `OP_MSG` with a single body plus write sequences for `insert`, `update`, `delete` and `bulkWrite`. It translates legacy PyMongo raw and exhaust queries, `OP_GET_MORE`, and unacknowledged insert, update and delete messages. The `getLastError` shim covers an immediately preceding legacy write on the same socket with the default acknowledgement.
 

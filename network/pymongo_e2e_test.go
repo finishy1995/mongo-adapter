@@ -33,11 +33,11 @@ func docker(t *testing.T, args ...string) string {
 
 // Only connect to the container created by this run. Never read a database URI
 // from the environment or fall back to a default port.
-func startMongo80(t *testing.T) {
+func disposableMongo(t *testing.T, version string) (string, *mongo.Client, string) {
 	t.Helper()
 	id := docker(t, "run", "--detach", "--rm", "--publish", "127.0.0.1::27017",
 		"--tmpfs", "/data/db", "--tmpfs", "/data/configdb", "--cpus=1", "--memory=1g",
-		"mongo:8.0", "--wiredTigerCacheSizeGB", "0.25")
+		"mongo:"+version, "--wiredTigerCacheSizeGB", "0.25")
 	t.Cleanup(func() { docker(t, "rm", "--force", id) })
 	addr := docker(t, "port", id, "27017/tcp")
 	host, port, err := net.SplitHostPort(addr)
@@ -50,16 +50,21 @@ func startMongo80(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	previous := protocol.RegisterMongoDB(client)
 	t.Cleanup(func() {
-		protocol.RegisterMongoDB(previous)
 		if err := client.Disconnect(context.Background()); err != nil {
 			t.Error(err)
 		}
 	})
 	if err := client.Ping(ctx, nil); err != nil {
-		t.Fatalf("waiting for disposable MongoDB: %v", err)
+		t.Fatalf("waiting for disposable MongoDB %s: %v", version, err)
 	}
+	return addr, client, id
+}
+
+func startMongo80(t *testing.T) {
+	_, client, _ := disposableMongo(t, "8.0")
+	previous := protocol.RegisterMongoDB(client)
+	t.Cleanup(func() { protocol.RegisterMongoDB(previous) })
 }
 
 // Bootstrap uv only inside the test's temp directory when it isn't on PATH.

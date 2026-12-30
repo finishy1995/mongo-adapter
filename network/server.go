@@ -78,25 +78,14 @@ func (s *Server) OnTraffic(c gnet.Conn) (action gnet.Action) {
 		c.SetContext(nil)
 	}
 	for {
-		header, err := c.Peek(protocol.HeaderSize)
-		if errors.Is(err, io.ErrShortBuffer) {
+		frame, err := peekFrame(c)
+		if err != nil {
+			return gnet.Close
+		}
+		if frame == nil {
 			break
 		}
-		if err != nil || len(header) < protocol.HeaderSize {
-			return gnet.Close
-		}
-		length := int(binary.LittleEndian.Uint32(header))
-		if length < protocol.HeaderSize || length > protocol.MaxMessageSize {
-			return gnet.Close
-		}
-		full, err := c.Peek(length)
-		if errors.Is(err, io.ErrShortBuffer) {
-			break
-		}
-		if err != nil || len(full) < length || !s.protocolServer.OnMessage(c, full[:length]) {
-			return gnet.Close
-		}
-		if n, err := c.Discard(length); err != nil || n != length {
+		if !s.protocolServer.OnMessage(c, frame) || !discardFrame(c, len(frame)) {
 			return gnet.Close
 		}
 		if _, ok := c.Context().(*protocol.ExhaustCursor); ok {
@@ -115,4 +104,33 @@ func wake(c gnet.Conn) gnet.Action {
 
 func (s *Server) OnTick() (delay time.Duration, action gnet.Action) {
 	return 0, gnet.None
+}
+
+// A nil frame without an error means that gnet must keep the partial input.
+// The slice belongs to gnet and expires at Discard.
+func peekFrame(c gnet.Conn) ([]byte, error) {
+	header, err := c.Peek(protocol.HeaderSize)
+	if errors.Is(err, io.ErrShortBuffer) {
+		return nil, nil
+	}
+	if err != nil || len(header) < protocol.HeaderSize {
+		return nil, io.ErrUnexpectedEOF
+	}
+	length := int(binary.LittleEndian.Uint32(header))
+	if length < protocol.HeaderSize || length > protocol.MaxMessageSize {
+		return nil, errors.New("invalid frame length")
+	}
+	full, err := c.Peek(length)
+	if errors.Is(err, io.ErrShortBuffer) {
+		return nil, nil
+	}
+	if err != nil || len(full) < length {
+		return nil, io.ErrUnexpectedEOF
+	}
+	return full[:length], nil
+}
+
+func discardFrame(c gnet.Conn, length int) bool {
+	n, err := c.Discard(length)
+	return err == nil && n == length
 }
