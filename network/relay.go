@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"net"
 	"os"
-	"sync/atomic"
 	"time"
 
 	"finishy1995/mongo-adapter/library/log"
@@ -27,9 +26,7 @@ type Relay struct {
 	Hook       protocol.Hook
 	IdleWake   time.Duration
 	writes     list.List // one ingress loop owns write admission across all sockets
-	clients    int
-	stopWake   chan struct{}
-	traffic    atomic.Bool
+	waker      idleLoop
 }
 
 type pair struct {
@@ -107,13 +104,7 @@ func (r *Relay) OnOpen(c gnet.Conn) ([]byte, gnet.Action) {
 	p := &pair{client: c, stream: r.Mirror.NewStream(r.Hook), cancel: cancel}
 	c.SetContext(p)
 	loop := c.EventLoop()
-	if r.IdleWake > 0 {
-		r.clients++
-		if r.clients == 1 {
-			r.stopWake = make(chan struct{})
-			go r.wakeIdle(loop, r.stopWake)
-		}
-	}
+	r.waker.open(loop, r.IdleWake)
 	go func() {
 		defer cancel()
 		var term context.Context
@@ -145,50 +136,13 @@ func (r *Relay) OnOpen(c gnet.Conn) ([]byte, gnet.Action) {
 	return nil, gnet.None
 }
 
-// One optional ticker per relay, regardless of the number of clients. Skip
-// active intervals and allow at most one outstanding local wakeup. No data
-// goes to the database or to any client.
-func (r *Relay) wakeIdle(loop gnet.EventLoop, stop <-chan struct{}) {
-	ticker := time.NewTicker(r.IdleWake)
-	defer ticker.Stop()
-	ack := make(chan struct{}, 1)
-	wake := gnet.RunnableFunc(func(context.Context) error {
-		ack <- struct{}{}
-		return nil
-	})
-	for {
-		select {
-		case <-stop:
-			return
-		case <-ticker.C:
-			if r.traffic.Swap(false) {
-				continue
-			}
-			if loop.Execute(context.Background(), wake) != nil {
-				return
-			}
-		}
-		select {
-		case <-stop:
-			return
-		case <-ack:
-		}
-	}
-}
-
 func (r *Relay) OnClose(c gnet.Conn, _ error) gnet.Action {
 	p, ok := c.Context().(*pair)
 	if !ok || p.closed {
 		return gnet.None
 	}
 	p.closed = true
-	if r.IdleWake > 0 {
-		r.clients--
-		if r.clients == 0 {
-			close(r.stopWake)
-			r.stopWake = nil
-		}
-	}
+	r.waker.close()
 	p.cancel()
 	if p.stopRetire != nil {
 		p.stopRetire()
@@ -262,7 +216,7 @@ func (r *Relay) flush(p *pair) bool {
 
 func (r *Relay) OnTraffic(c gnet.Conn) gnet.Action {
 	if r.IdleWake > 0 {
-		r.traffic.Store(true)
+		r.waker.traffic.Store(true)
 	}
 	p := c.Context().(*pair)
 	if p.closed {

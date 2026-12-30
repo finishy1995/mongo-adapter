@@ -11,6 +11,21 @@ import (
 	"go.mongodb.org/mongo-driver/bson"
 )
 
+// NoReply identifies frames that require no client acknowledgement.
+// The envelope parser still validates the entire command before dispatch.
+func NoReply(frame []byte) bool {
+	if len(frame) < HeaderSize+4 {
+		return false
+	}
+	switch int32(binary.LittleEndian.Uint32(frame[12:])) {
+	case OP_INSERT, OP_UPDATE, OP_DELETE:
+		return true
+	case OP_MSG:
+		return frame[HeaderSize]&2 != 0
+	}
+	return false
+}
+
 type request struct {
 	doc          bson.D
 	noReply      bool
@@ -18,106 +33,128 @@ type request struct {
 	exhaust      bool
 }
 
+// A command envelope borrows the input until the driver call completes.
+// Legacy opcodes already have their equivalent command in request.doc.
+type envelope struct {
+	request
+	body      bson.Raw
+	database  string
+	sequences bson.D
+}
+
 func decodeCommand(op int32, body []byte) (request, error) {
-	buf := bytes.NewBuffer(body)
-	var flags uint32
-	if err := binary.Read(buf, binary.LittleEndian, &flags); err != nil {
+	e, err := readEnvelope(op, body)
+	if err != nil {
 		return request{}, err
 	}
+	return e.decode()
+}
+
+// Mirror inspection, handshake and legacy compatibility need typed fields.
+func (e envelope) decode() (request, error) {
+	if e.body == nil {
+		return e.request, nil
+	}
+	var doc bson.D
+	if err := bson.Unmarshal(e.body, &doc); err != nil || len(doc) == 0 {
+		return request{}, errors.New("invalid or empty BSON command")
+	}
+	if e.database != "" {
+		if _, ok := getValueFromD(doc, "$db"); !ok {
+			doc = append(doc, bson.E{Key: "$db", Value: e.database})
+		}
+	}
+	for _, seq := range e.sequences {
+		_, exists := getValueFromD(doc, seq.Key)
+		if exists || sequenceCommand[seq.Key] != doc[0].Key {
+			return request{}, errors.New("conflicting document sequence")
+		}
+	}
+	e.doc = append(doc, e.sequences...)
+	return e.request, nil
+}
+
+func readEnvelope(op int32, body []byte) (envelope, error) {
+	var e envelope
+	if len(body) < 4 {
+		return e, io.ErrUnexpectedEOF
+	}
+	flags := binary.LittleEndian.Uint32(body)
+	buf := bytes.NewBuffer(body[4:])
 	switch op {
 	case OP_MSG:
 		const moreToCome = 1 << 1
 		if flags&0xffff&^moreToCome != 0 {
-			return request{}, fmt.Errorf("unsupported OP_MSG flags %#x", flags)
+			return e, fmt.Errorf("unsupported OP_MSG flags %#x", flags)
 		}
-		doc, err := readSections(buf)
-		return request{doc: doc, noReply: flags&moreToCome != 0}, err
+		e.noReply = flags&moreToCome != 0
+		err := e.readSections(buf)
+		return e, err
 	case OP_QUERY, OP_GET_MORE, OP_INSERT, OP_UPDATE, OP_DELETE:
 		namespace, err := readCString(buf)
 		if err != nil {
-			return request{}, err
+			return e, err
 		}
 		database, ok := strings.CutSuffix(namespace, ".$cmd")
 		if op != OP_QUERY || !ok {
-			return legacyRequest(op, flags, namespace, buf)
+			e.request, err = legacyRequest(op, flags, namespace, buf)
+			return e, err
 		}
 		if database == "" {
-			return request{}, errors.New("missing database")
+			return e, errors.New("missing database")
 		}
 		// numberToSkip and numberToReturn are unused for command replies.
 		if len(buf.Next(8)) != 8 {
-			return request{}, io.ErrUnexpectedEOF
+			return e, io.ErrUnexpectedEOF
 		}
-		doc, err := readCommand(buf)
+		e.database = database
+		e.body, err = readBSON(buf, maxCommandSize)
 		if err != nil {
-			return request{}, err
+			return e, err
 		}
 		if buf.Len() > 0 {
 			selector, err := readBSONBytes(buf)
 			if err != nil || selector.Validate() != nil || buf.Len() != 0 {
-				return request{}, errors.New("invalid return fields selector")
+				return e, errors.New("invalid return fields selector")
 			}
 		}
-		if _, ok := getValueFromD(doc, "$db"); !ok {
-			doc = append(doc, bson.E{Key: "$db", Value: database})
-		}
-		return request{doc: doc}, nil
+		return e, nil
 	default:
-		return request{}, fmt.Errorf("unsupported opcode %d", op)
+		return e, fmt.Errorf("unsupported opcode %d", op)
 	}
 }
 
-func readCommand(buf *bytes.Buffer) (bson.D, error) {
-	raw, err := readBSON(buf, maxCommandSize)
-	if err != nil {
-		return nil, err
-	}
-	var doc bson.D
-	if err := bson.Unmarshal(raw, &doc); err != nil || len(doc) == 0 {
-		return nil, errors.New("invalid or empty BSON command")
-	}
-	return doc, nil
-}
-
-// A body and its sequences may arrive in either order. RunCommand expects the
-// write arrays inline, with the command name still the first key.
-func readSections(buf *bytes.Buffer) (bson.D, error) {
-	var doc, sequences bson.D
+// A body and its sequences may arrive in either order.
+func (e *envelope) readSections(buf *bytes.Buffer) error {
 	for buf.Len() > 0 {
 		kind, _ := buf.ReadByte()
 		switch kind {
 		case 0:
-			if doc != nil {
-				return nil, errors.New("duplicate OP_MSG body")
+			if e.body != nil {
+				return errors.New("duplicate OP_MSG body")
 			}
 			var err error
-			doc, err = readCommand(buf)
+			e.body, err = readBSON(buf, maxCommandSize)
 			if err != nil {
-				return nil, err
+				return err
 			}
 		case 1:
 			seq, err := readSequence(buf)
 			if err != nil {
-				return nil, err
+				return err
 			}
-			if _, exists := getValueFromD(sequences, seq.Key); exists {
-				return nil, errors.New("duplicate sequence")
+			if _, exists := getValueFromD(e.sequences, seq.Key); exists {
+				return errors.New("duplicate sequence")
 			}
-			sequences = append(sequences, seq)
+			e.sequences = append(e.sequences, seq)
 		default:
-			return nil, fmt.Errorf("unknown OP_MSG section %d", kind)
+			return fmt.Errorf("unknown OP_MSG section %d", kind)
 		}
 	}
-	if doc == nil {
-		return nil, errors.New("missing OP_MSG body")
+	if e.body == nil {
+		return errors.New("missing OP_MSG body")
 	}
-	for _, seq := range sequences {
-		_, exists := getValueFromD(doc, seq.Key)
-		if exists || sequenceCommand[seq.Key] != doc[0].Key {
-			return nil, errors.New("conflicting document sequence")
-		}
-	}
-	return append(doc, sequences...), nil
+	return nil
 }
 
 var sequenceCommand = map[string]string{

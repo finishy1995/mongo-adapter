@@ -10,6 +10,10 @@ import (
 	"go.mongodb.org/mongo-driver/bson"
 )
 
+func writeReply(conn Conn, id int32, reply OpReply, docs []bson.Raw) bool {
+	return writePacket(conn, replyFrame(id, reply, docs))
+}
+
 // Build requests independently of the adapter's decoder.
 func frame(op int32, body []byte) []byte {
 	buf := make([]byte, 16, 16+len(body))
@@ -182,8 +186,7 @@ func TestMsgFlags(t *testing.T) {
 }
 
 func TestUnencodableReply(t *testing.T) {
-	var conn bytes.Buffer
-	if NewServer().sendResponse(&conn, 1, OP_MSG, encodeReply(bson.M{"value": make(chan int)})) || conn.Len() != 0 {
+	if responseFrame(1, OP_MSG, encodeReply(bson.M{"value": make(chan int)})) != nil {
 		t.Error("reported success or wrote data after BSON marshal error")
 	}
 }
@@ -201,6 +204,13 @@ func FuzzDecodeCommand(f *testing.F) {
 	f.Add(OP_MSG, make([]byte, 4))
 	f.Fuzz(func(t *testing.T, op int32, body []byte) {
 		req, err := decodeCommand(op, body)
+		if e, envelopeErr := readEnvelope(op, body); envelopeErr == nil {
+			if raw, database, name := e.driverCommand(); raw != nil {
+				if err != nil || database == "" || name == "" || raw.Validate() != nil || name != req.doc[0].Key || database != getDBFromD(req.doc) {
+					t.Fatalf("inconsistent fast path for opcode %d", op)
+				}
+			}
+		}
 		if err == nil && (len(req.doc) == 0 || op == OP_QUERY && req.noReply) {
 			t.Fatalf("invalid decoded command: %v, noReply=%v", req.doc, req.noReply)
 		}

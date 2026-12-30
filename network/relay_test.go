@@ -184,8 +184,8 @@ func TestWakeOnlyIdleRelay(t *testing.T) {
 		loop := wakeLoop{tasks: make(chan gnet.Runnable, 8)}
 		r := &Relay{IdleWake: 250 * time.Microsecond}
 		stop := make(chan struct{})
-		r.traffic.Store(true)
-		go r.wakeIdle(loop, stop)
+		r.waker.traffic.Store(true)
+		go r.waker.run(loop, r.IdleWake, stop)
 		synctest.Wait()
 		time.Sleep(r.IdleWake)
 		synctest.Wait()

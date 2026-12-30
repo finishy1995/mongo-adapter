@@ -41,7 +41,7 @@ func parseConfig(args []string, stderr io.Writer) (config, error) {
 	flags.StringVar(&cfg.expose, "expose", "127.0.0.1:27017", "address advertised to clients")
 	flags.StringVar(&cfg.logLevel, "loglevel", "INFO", "DEBUG, INFO, WARN, ERROR")
 	flags.StringVar(&cfg.mirrorURI, "mirror-uri", "", "independent validation MongoDB URI (enables raw primary relay)")
-	flags.DurationVar(&cfg.relayIdleWake, "relay-idle-wake", 0, "local idle event loop wake interval for the raw relay (0 disables, consumes extra CPU)")
+	flags.DurationVar(&cfg.relayIdleWake, "relay-idle-wake", 0, "local idle event loop wake interval in either mode (0 disables, consumes extra CPU)")
 	flags.StringVar(&cfg.mirror.OplogDir, "mirror-oplog", ".mongo-adapter", "durable oplog directory for this primary and target")
 	flags.IntVar(&cfg.mirror.Capacity, "mirror-queue", 4096, "maximum outstanding mirror operations")
 	flags.Int64Var(&cfg.mirror.MaxBytes, "mirror-bytes", 128<<20, "maximum retained mirror frame bytes")
@@ -70,6 +70,9 @@ func parseConfig(args []string, stderr io.Writer) (config, error) {
 	if cfg.uri == "" {
 		return cfg, errors.New("-uri parameter is required")
 	}
+	if cfg.relayIdleWake < 0 {
+		return cfg, errors.New("-relay-idle-wake must be non-negative")
+	}
 	var err error
 	if cfg.mirrorURI != "" {
 		var explicitExpose bool
@@ -91,9 +94,6 @@ func parseConfig(args []string, stderr io.Writer) (config, error) {
 			}
 		}
 		cfg.mirror.Primary = cfg.primary
-		if cfg.relayIdleWake < 0 {
-			return cfg, errors.New("-relay-idle-wake must be non-negative")
-		}
 		if cfg.mirror.FlushInterval <= 0 || cfg.mirror.FlushRecords <= 0 || cfg.mirror.FlushBytes <= 0 {
 			return cfg, errors.New("mirror flush interval, record and byte thresholds must be positive")
 		}
@@ -199,7 +199,8 @@ func serve(cfg config) error {
 	if hook != nil {
 		hooks = append(hooks, hook)
 	}
-	return network.ListenAndServeContext(ctx, cfg.listen, protocol.NewServer(hooks...), onBoot)
+	target := network.Server{IdleWake: cfg.relayIdleWake}
+	return target.Serve(ctx, cfg.listen, protocol.NewServer(hooks...), onBoot)
 }
 
 func run(args []string, stderr io.Writer) int {

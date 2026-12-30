@@ -50,6 +50,55 @@ type testConn struct {
 	input               []byte
 	output              bytes.Buffer
 	peekErr, discardErr error
+	loop                *testLoop
+	closed              bool
+}
+
+type testLoop struct {
+	gnet.EventLoop
+	tasks chan func()
+}
+
+func (l *testLoop) Execute(ctx context.Context, task gnet.Runnable) error {
+	l.tasks <- func() { _ = task.Run(ctx) }
+	return nil
+}
+
+func (c *testConn) EventLoop() gnet.EventLoop {
+	if c.loop == nil {
+		c.loop = &testLoop{tasks: make(chan func(), 1)}
+	}
+	return c.loop
+}
+
+func (c *testConn) InboundBuffered() int  { return len(c.input) }
+func (c *testConn) Dup() (int, error)     { return -1, errors.New("no socket") }
+func (c *testConn) OutboundBuffered() int { return 0 }
+func (c *testConn) Close() error          { c.closed = true; return nil }
+
+// Simulate successive event-loop turns until the worker needs more input.
+func driveTraffic(t *testing.T, s *Server, c gnet.Conn) gnet.Action {
+	t.Helper()
+	if c.Context() == nil {
+		s.OnOpen(c)
+		t.Cleanup(func() { s.OnClose(c, nil) })
+	}
+	if a := s.OnTraffic(c); a != gnet.None {
+		return a
+	}
+	d := c.Context().(*translation)
+	for d.status.Load() != idle {
+		select {
+		case complete := <-c.EventLoop().(*testLoop).tasks:
+			complete()
+		case <-time.After(2 * time.Second):
+			t.Fatal("no worker completion")
+		}
+		if tc, ok := c.(*testConn); ok && tc.closed {
+			return gnet.Close
+		}
+	}
+	return gnet.None
 }
 
 func (c *testConn) Context() any       { return c.ctx }
@@ -91,14 +140,15 @@ func ping(t testing.TB, id uint32) []byte {
 
 func TestTrafficFragmentation(t *testing.T) {
 	s := &Server{protocolServer: protocol.NewServer()}
+	t.Cleanup(s.workers.Wait)
 	packet := ping(t, 77)
 	for split := 0; split < len(packet); split++ {
 		c := &testConn{input: packet[:split]}
-		if s.OnTraffic(c) != gnet.None || c.output.Len() != 0 || !bytes.Equal(c.input, packet[:split]) {
+		if driveTraffic(t, s, c) != gnet.None || c.output.Len() != 0 || !bytes.Equal(c.input, packet[:split]) {
 			t.Fatalf("acted on partial frame at byte %d", split)
 		}
 		c.input = packet
-		if s.OnTraffic(c) != gnet.None || len(c.input) != 0 || c.output.Len() < 21 {
+		if driveTraffic(t, s, c) != gnet.None || len(c.input) != 0 || c.output.Len() < 21 {
 			t.Fatalf("failed to complete frame at byte %d", split)
 		}
 	}
@@ -106,13 +156,14 @@ func TestTrafficFragmentation(t *testing.T) {
 
 func TestTrafficPipelining(t *testing.T) {
 	s := &Server{protocolServer: protocol.NewServer()}
+	t.Cleanup(s.workers.Wait)
 	last := ping(t, 3)
 	c := &testConn{input: bytes.Join([][]byte{ping(t, 1), ping(t, 2), last[:18]}, nil)}
-	if s.OnTraffic(c) != gnet.None || !bytes.Equal(c.input, last[:18]) {
+	if driveTraffic(t, s, c) != gnet.None || !bytes.Equal(c.input, last[:18]) {
 		t.Fatal("did not preserve incomplete third frame")
 	}
 	c.input = append(c.input, last[18:]...)
-	if s.OnTraffic(c) != gnet.None || len(c.input) != 0 {
+	if driveTraffic(t, s, c) != gnet.None || len(c.input) != 0 {
 		t.Fatal("did not complete third frame")
 	}
 	for id := uint32(1); id <= 3; id++ {
@@ -151,6 +202,7 @@ func TestExhaustWaitsForSlowReader(t *testing.T) {
 		mtest.CreateSuccessResponse(),
 	)
 	s := &Server{protocolServer: protocol.NewServer()}
+	t.Cleanup(s.workers.Wait)
 	packet := make([]byte, 16)
 	packet = binary.LittleEndian.AppendUint32(packet, 64) // exhaust
 	packet = append(packet, "db.items\x00"...)
@@ -162,7 +214,7 @@ func TestExhaustWaitsForSlowReader(t *testing.T) {
 	c := &slowConn{wakes: make(chan struct{}, 2)}
 	c.input = append(packet, ping(t, 12)...)
 	for range 2 {
-		if s.OnTraffic(c) != gnet.None || c.Context() == nil || len(mt.GetAllStartedEvents()) != 1 {
+		if driveTraffic(t, s, c) != gnet.None || !c.Context().(*translation).more || len(mt.GetAllStartedEvents()) != 1 {
 			t.Fatal("fetched more documents or processed the ping before the first reply drained")
 		}
 		select {
@@ -172,7 +224,7 @@ func TestExhaustWaitsForSlowReader(t *testing.T) {
 		}
 	}
 	c.output.Reset()
-	if s.OnTraffic(c) != gnet.None || c.Context() != nil || len(c.input) != 0 {
+	if driveTraffic(t, s, c) != gnet.None || c.Context().(*translation).more || len(c.input) != 0 {
 		t.Fatal("failed to finish exhaust and resume pipelined traffic")
 	}
 	for _, id := range []uint32{11, 12} {
@@ -186,11 +238,12 @@ func TestExhaustWaitsForSlowReader(t *testing.T) {
 
 func TestTrafficRejectsInvalidFrames(t *testing.T) {
 	s := &Server{protocolServer: protocol.NewServer()}
+	t.Cleanup(s.workers.Wait)
 	for _, n := range []uint32{0, 15, 16, protocol.MaxMessageSize + 1, 0xffffffff} {
 		header := make([]byte, 16)
 		binary.LittleEndian.PutUint32(header, n)
 		c := &testConn{input: header}
-		if s.OnTraffic(c) != gnet.Close || c.output.Len() != 0 {
+		if driveTraffic(t, s, c) != gnet.Close || c.output.Len() != 0 {
 			t.Errorf("did not close on invalid length or opcode %d", n)
 		}
 	}
@@ -198,7 +251,7 @@ func TestTrafficRejectsInvalidFrames(t *testing.T) {
 		{peekErr: io.ErrClosedPipe},
 		{input: ping(t, 1), discardErr: io.ErrClosedPipe},
 	} {
-		if s.OnTraffic(c) != gnet.Close {
+		if driveTraffic(t, s, c) != gnet.Close {
 			t.Error("kept broken stream open")
 		}
 	}
@@ -206,6 +259,7 @@ func TestTrafficRejectsInvalidFrames(t *testing.T) {
 
 func TestConnectionCallbacks(t *testing.T) {
 	s := &Server{}
+	t.Cleanup(s.workers.Wait)
 	c := &testConn{}
 	if out, action := s.OnOpen(c); action != gnet.None || len(out) != 0 {
 		t.Error("unexpected greeting")
@@ -227,4 +281,31 @@ func TestMustStartRejectsMissingAddress(t *testing.T) {
 		}
 	}()
 	NewServerAndMustStart("", protocol.NewServer())
+}
+
+func TestTranslationHooksRunOnCompletion(t *testing.T) {
+	mt := mtest.New(t, mtest.NewOptions().ClientType(mtest.Mock).ShareClient(true))
+	previous := protocol.RegisterMongoDB(mt.Client)
+	t.Cleanup(func() { protocol.RegisterMongoDB(previous) })
+	mt.AddMockResponses(mtest.CreateSuccessResponse())
+	var events []protocol.RequestEvent
+	s := &Server{protocolServer: protocol.NewServer(func(e protocol.RequestEvent) { events = append(events, e) })}
+	c := &testConn{input: ping(t, 13)}
+	s.OnOpen(c)
+	t.Cleanup(func() { s.OnClose(c, nil); s.workers.Wait() })
+	if s.OnTraffic(c) != gnet.None {
+		t.Fatal("dispatch failed")
+	}
+	select {
+	case complete := <-c.loop.tasks:
+		if len(events) != 0 || c.output.Len() != 0 {
+			t.Fatal("worker touched hook or gnet output")
+		}
+		complete()
+		if len(events) != 1 || !events[0].Success || events[0].Command != "ping" || c.output.Len() == 0 {
+			t.Fatalf("missing completion: %v", events)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("worker did not return to the socket loop")
+	}
 }

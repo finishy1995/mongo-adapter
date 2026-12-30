@@ -80,8 +80,17 @@ Connect clients to `mongodb://127.0.0.1:37017/?directConnection=true`. Keep the 
 | `-expose` | `127.0.0.1:27017` | Address clients receive during discovery |
 | `-loglevel` | `INFO` | `DEBUG`, `INFO`, `WARN`, `ERROR` |
 | `-plugins` | Off | `status`, `tps`, or `status,tps` |
+| `-relay-idle-wake` | 0s | Optional local event loop wake interval in either mode, off by default |
 
 Metrics log at INFO once per active second. `status` reports request count, success rate and latency. `tps` counts successful `find`, `insert`, `update` and `delete` commands.
+
+### Single-target concurrency
+
+Omit `-mirror-uri` for driver-based translation. The gnet loop frames input and runs completion hooks. Each client has its own worker for BSON processing, driver calls and legacy cursor state. A slow query or an exhaust cursor on one socket allows other sockets to keep running. Commands on the **same socket** execute in order, including pipelined writes followed by `getLastError`. Use separate client connections for parallel queries. The target's driver pool and server capacity still limit concurrency. A URI with `maxPoolSize=1` allows only one checked-out connection per server.
+
+A client disconnect cancels a blocked query and releases its driver pool slot. An admitted write with no reply can finish after a disconnect. Shutdown cancels outstanding work and waits for worker cleanup before disconnecting the driver. A connection with more than two maximum-size messages of unread input (96,000,000 bytes) is closed to bound pipelined data. On Unix the worker uses one additional file descriptor per client for replies. If the descriptor cannot be duplicated, the event loop handles output. Allow for both client and driver descriptors when sizing the process limit.
+
+For most commands the adapter preserves ordered BSON directly, removes client session and top-level `$` fields, and embeds document sequences as arrays for the driver. The driver still selects the server, authenticates and supplies its own session. Handshakes, legacy queries and special BSON cases use the typed decoder. The optional `-relay-idle-wake=250us` setting spends additional idle CPU to lower first-request latency on established connections. It sends no MongoDB probes.
 
 ## Mirror mode
 
@@ -212,6 +221,27 @@ go test ./mirror -run '^$' -bench '^BenchmarkRecordLoop$' -benchmem -benchtime=1
 The adapter accepts `OP_QUERY` commands on `<db>.$cmd` and `OP_MSG` with a single body plus write sequences for `insert`, `update`, `delete` and `bulkWrite`. It translates legacy PyMongo raw and exhaust queries, `OP_GET_MORE`, and unacknowledged insert, update and delete messages. The `getLastError` shim covers an immediately preceding legacy write on the same socket with the default acknowledgement.
 
 The upstream driver embeds write sequences in one BSON command. To leave room for command metadata and array keys, the handshake advertises at most 16 MiB + 16 KiB per message and 1,000 operations per batch. Drivers can split larger writes. Smaller upstream limits still apply. Checksums, compression, client transactions and general legacy opcode support are outside this compatibility scope. The adapter supplies its own upstream sessions. The legacy `getnonce` reply provides no authentication.
+
+### Single-target performance
+
+The [loopback tests](network/translation_latency_test.go) use one gnet loop and the regular driver pool against a simulated primary. With eight connected clients and 20 ms of simulated database work per query, peak concurrent queries rose from **1 to 8**. The median time for all eight replies fell from **173.73 ms to 21.65 ms**. Each run used a warm-up burst and five timed bursts. The [concurrency tests](network/integration_test.go) also hold one query until another socket finishes and check cancellation with a one-connection pool.
+
+The following client-visible overhead is the relayed round trip minus the direct round trip for each pair, alternating which goes first. Figures show the medians of three runs on macOS amd64 with Go 1.27.4, without the race detector or metrics hooks. Each idle case had 40 pairs spaced 100 ms apart. Each continuous case had 400 pairs with one command outstanding. The insert carries seven small documents. The larger count uses 100 predicates in `$or`.
+
+| Request | At `c399596` P50 / P95 | Concurrent P50 / P95 | Concurrent with `-relay-idle-wake=250us` P50 / P95 |
+| --- | ---: | ---: | ---: |
+| Idle count | 232 / 373 µs | 229 / 369 µs | 94 / 147 µs |
+| Idle insert | 257 / 403 µs | 240 / 376 µs | 85 / 170 µs |
+| Continuous count | 54 / 90 µs | 56 / 87 µs | 57 / 95 µs |
+| Continuous insert | 64 / 101 µs | 57 / 91 µs | 57 / 91 µs |
+| Continuous count with 100 predicates | 153 / 212 µs | 63 / 102 µs | 63 / 93 µs |
+
+The extra worker scheduling can slightly increase latency on tiny commands. A separate [in-memory driver test](protocol/translation_bench_test.go) measured a 100-document inline insert at 140 µs and 1,300 allocations before the change, then 16 µs and 57 allocations. Neither test includes real server execution, TLS or a WAN. These measurements do not establish a 50 µs latency bound.
+
+```sh
+go test -tags=e2e -count=3 -v -run '^TestTranslation((IdleWake)?Latency|Burst)$' ./network
+go test -tags=e2e -count=1 -v -run '^TestTranslationCost$' ./protocol
+```
 
 ### Go checks
 

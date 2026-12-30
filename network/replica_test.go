@@ -33,12 +33,17 @@ type mockSet struct {
 	primary atomic.Int32
 	counts  [2]atomic.Int32
 	inserts [2]atomic.Int32
+	observe func(string)
 }
 
 func startMockSet(t *testing.T) *mockSet {
+	return startObservedSet(t, nil)
+}
+
+func startObservedSet(t *testing.T, observe func(string)) *mockSet {
 	t.Helper()
 	listeners := []*net.TCPListener{listenTest(t), listenTest(t)}
-	s := &mockSet{hosts: []string{listeners[0].Addr().String(), listeners[1].Addr().String()}}
+	s := &mockSet{observe: observe, hosts: []string{listeners[0].Addr().String(), listeners[1].Addr().String()}}
 	s.primary.Store(1)
 	var workers sync.WaitGroup
 	for i, ln := range listeners {
@@ -89,6 +94,9 @@ func (s *mockSet) serve(i int, c net.Conn) {
 		}
 		leader := int(s.primary.Load())
 		name, _ := protocol.CommandName(frame)
+		if s.observe != nil {
+			s.observe(name)
+		}
 		doc := mtest.CreateSuccessResponse()
 		switch {
 		case protocol.IsHandshake(name):

@@ -56,6 +56,10 @@ func encodeReply(doc bson.M) bson.Raw {
 }
 
 func messageHandle(message bson.D) bson.Raw {
+	return handleCommand(context.Background(), message)
+}
+
+func handleCommand(ctx context.Context, message bson.D) bson.Raw {
 	if db == nil {
 		return encodeReply(bson.M{"ok": 0, "errmsg": "MongoDB server connection error"})
 	}
@@ -77,9 +81,13 @@ func messageHandle(message bson.D) bson.Raw {
 		cmd = bson.D{{Key: name, Value: 1}}
 	}
 
+	return runCommand(ctx, database, name, cmd, handshake)
+}
+
+func runCommand(ctx context.Context, database, name string, cmd any, handshake bool) bson.Raw {
 	// The driver also returns the original BSON on command and write errors.
 	// Preserve error codes, partial results, BSON types and nested key order.
-	result, err := db.Database(database).RunCommand(context.Background(), cmd).Raw()
+	result, err := targetDatabase(database).RunCommand(ctx, cmd).Raw()
 	if err != nil {
 		log.Warnf("MongoDB command %s failed: %T", name, err)
 		if len(result) == 0 {

@@ -1,6 +1,11 @@
 package protocol
 
-import "go.mongodb.org/mongo-driver/bson"
+import (
+	"context"
+	"time"
+
+	"go.mongodb.org/mongo-driver/bson"
+)
 
 // ExhaustCursor holds only the routing information needed to fetch another
 // legacy OP_REPLY. It never retains the client frame or the previous batch.
@@ -10,73 +15,79 @@ type ExhaustCursor struct {
 	id                      int64
 }
 
-func sendCursorReply(conn Conn, requestID int32, req request, result bson.Raw) bool {
+func cursorReply(state connectionContext, requestID int32, req request, result bson.Raw) ([]byte, bool) {
 	cursor := &ExhaustCursor{requestID: requestID, database: getDBFromD(req.doc)}
 	cursor.collection, _ = req.doc[0].Value.(string)
 	if req.doc[0].Key == "getMore" {
 		cursor.collection = req.doc[1].Value.(string)
 	}
-	if !cursor.send(conn, result) {
+	frame := cursor.frame(result)
+	if frame == nil {
 		cursor.Close()
-		return false
+		return nil, false
 	}
 	if !req.exhaust || cursor.id == 0 {
-		return true
+		return frame, false
 	}
 	size, _ := getValueFromD(req.doc, "batchSize")
 	cursor.size, _ = size.(int32)
 	// gnet resumes the stream on subsequent event-loop turns.
-	c, ok := conn.(connectionContext)
-	if !ok {
+	if state == nil {
 		cursor.Close()
-		return false
+		return nil, false
 	}
-	c.SetContext(cursor)
-	return true
+	state.SetContext(cursor)
+	return frame, true
 }
 
-func (c *ExhaustCursor) send(conn Conn, result bson.Raw) bool {
+func (c *ExhaustCursor) frame(result bson.Raw) []byte {
 	if !commandSucceeded(result) {
 		c.id = 0
 		code, _ := result.Lookup("code").AsInt64OK()
 		if code == 43 { // CursorNotFound
-			return writeReply(conn, c.requestID, OpReply{ResponseFlags: 1}, nil)
+			return replyFrame(c.requestID, OpReply{ResponseFlags: 1}, nil)
 		}
 		msg, _ := result.Lookup("errmsg").StringValueOK()
 		doc := encodeReply(bson.M{"$err": msg, "code": int32(code)})
-		return writeReply(conn, c.requestID, OpReply{ResponseFlags: 2}, []bson.Raw{doc})
+		return replyFrame(c.requestID, OpReply{ResponseFlags: 2}, []bson.Raw{doc})
 	}
 	var batch struct {
 		ID                    int64
 		FirstBatch, NextBatch []bson.Raw
 	}
 	if err := result.Lookup("cursor").Unmarshal(&batch); err != nil {
-		return false
+		return nil
 	}
 	docs := batch.FirstBatch
 	if docs == nil {
 		docs = batch.NextBatch
 	}
 	if docs == nil {
-		return false
+		return nil
 	}
 	c.id = batch.ID
 	reply := OpReply{CursorID: c.id, StartingFrom: c.offset}
 	c.offset += int32(len(docs))
-	return writeReply(conn, c.requestID, reply, docs)
+	return replyFrame(c.requestID, reply, docs)
+}
+
+func (c *ExhaustCursor) nextFrame(ctx context.Context) []byte {
+	cmd := append(getMore(c.collection, c.id, c.size), bson.E{Key: "$db", Value: c.database})
+	return c.frame(handleCommand(ctx, cmd))
 }
 
 // Next writes one more batch. A failed write must close the connection.
 func (c *ExhaustCursor) Next(conn Conn) (more, ok bool) {
-	cmd := append(getMore(c.collection, c.id, c.size), bson.E{Key: "$db", Value: c.database})
-	ok = c.send(conn, messageHandle(cmd))
-	return c.id != 0, ok
+	frame := c.nextFrame(context.Background())
+	return c.id != 0, frame != nil && writePacket(conn, frame)
 }
 
 // Close releases the upstream cursor when a client stops reading early.
 func (c *ExhaustCursor) Close() {
 	if c.id != 0 {
-		messageHandle(bson.D{
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		handleCommand(ctx, bson.D{
 			{Key: "killCursors", Value: c.collection}, {Key: "cursors", Value: bson.A{c.id}},
 			{Key: "$db", Value: c.database},
 		})

@@ -30,7 +30,7 @@ func TestConfig(t *testing.T) {
 }
 
 func TestConfigErrorsAndHelp(t *testing.T) {
-	for _, args := range [][]string{nil, {"-uri="}, {"-uri"}, {"-unknown"}, {"-uri=x", "trailing"}, {"-uri=x", "-plugins=unknown"}} {
+	for _, args := range [][]string{nil, {"-uri="}, {"-uri"}, {"-unknown"}, {"-uri=x", "trailing"}, {"-uri=x", "-plugins=unknown"}, {"-uri=x", "-relay-idle-wake=-1ms"}} {
 		if _, err := parseConfig(args, io.Discard); err == nil {
 			t.Errorf("accepted %v", args)
 		}

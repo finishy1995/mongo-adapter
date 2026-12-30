@@ -91,3 +91,54 @@ func TestRespectSmallerUpstreamLimits(t *testing.T) {
 		t.Fatalf("raised upstream limits: %v", got)
 	}
 }
+
+func TestDriverCommandMatchesTypedCommand(t *testing.T) {
+	filter := bson.D{{Key: "$and", Value: bson.A{bson.D{{Key: "sku", Value: "abc"}}, bson.D{{Key: "stock", Value: bson.D{{Key: "$gt", Value: int64(3)}}}}}}}
+	find := document(t, bson.D{
+		{Key: "find", Value: "items"},
+		{Key: "$db", Value: "shop"},
+		{Key: "filter", Value: filter},
+		{Key: "lsid", Value: bson.D{{Key: "id", Value: "ignored"}}},
+		{Key: "sort", Value: bson.D{{Key: "b", Value: -1}, {Key: "a", Value: 1}}},
+		{Key: "$readPreference", Value: bson.D{{Key: "mode", Value: "secondary"}}},
+		{Key: "limit", Value: int64(7)},
+	})
+	insert := document(t, bson.D{{Key: "insert", Value: "items"}, {Key: "ordered", Value: false}})
+	row := document(t, bson.D{{Key: "_id", Value: int64(12)}, {Key: "blob", Value: []byte{0, 1, 2}}})
+	seq := sequence("documents", row, row)
+	for _, tc := range []struct {
+		op   int32
+		body []byte
+	}{
+		{OP_MSG, msgBody(find)},
+		{OP_QUERY, queryBody("archive.$cmd", find)},
+		{OP_QUERY, queryBody("archive.$cmd", insert)},
+		{OP_MSG, append(msgBody(insert), seq...)},
+		{OP_MSG, bytes.Join([][]byte{make([]byte, 4), seq, {0}, insert}, nil)},
+	} {
+		original := bytes.Clone(tc.body)
+		e, err := readEnvelope(tc.op, tc.body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, err := e.decode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, dbName, name := e.driverCommand()
+		if !bytes.Equal(raw, document(t, commandDocument(r.doc))) || dbName != getDBFromD(r.doc) || name != r.doc[0].Key || !bytes.Equal(tc.body, original) {
+			t.Fatalf("changed command, database or input: %s %s %s", name, dbName, raw)
+		}
+	}
+}
+
+func TestDriverCommandRejectsInvalidNestedValues(t *testing.T) {
+	bad := document(t, bson.D{{Key: "find", Value: "items"}, {Key: "filter", Value: bson.D{{Key: "flag", Value: true}}}})
+	for _, offset := range []int{2, 3} {
+		b := bytes.Clone(bad)
+		b[len(b)-offset] = 2 // invalid embedded document terminator or boolean
+		if raw, _, _ := (envelope{body: b}).driverCommand(); raw != nil {
+			t.Fatal("malformed nested value reached fast path")
+		}
+	}
+}

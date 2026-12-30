@@ -3,6 +3,7 @@ package protocol
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 
 	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/options"
@@ -17,10 +18,24 @@ func Ping(ctx context.Context) error {
 
 var db *mongo.Client
 
+// Keep a single reusable handle for the common case. Client-supplied names
+// must not grow a cache, and a new client must never reuse the old handle.
+var recentDatabase atomic.Pointer[mongo.Database]
+
+func targetDatabase(name string) *mongo.Database {
+	if d := recentDatabase.Load(); d != nil && d.Client() == db && d.Name() == name {
+		return d
+	}
+	d := db.Database(name)
+	recentDatabase.Store(d)
+	return d
+}
+
 // RegisterMongoDB installs the upstream before serving and returns the previous client.
 func RegisterMongoDB(client *mongo.Client) *mongo.Client {
 	previous := db
 	db = client
+	recentDatabase.Store(nil)
 	return previous
 }
 
@@ -35,8 +50,7 @@ func RegisterMongoDBByURI(uri string) error {
 
 // DisconnectMongoDB releases the upstream client after the listener has stopped.
 func DisconnectMongoDB(ctx context.Context) error {
-	client := db
-	db = nil
+	client := RegisterMongoDB(nil)
 	if client == nil {
 		return nil
 	}

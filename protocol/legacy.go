@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"strings"
@@ -169,10 +170,9 @@ type connectionContext interface {
 	SetContext(any)
 }
 
-func forward(conn Conn, op int32, doc bson.D) bson.Raw {
-	c, ok := conn.(connectionContext)
-	if !ok {
-		return messageHandle(doc)
+func forward(ctx context.Context, c connectionContext, op int32, doc bson.D) bson.Raw {
+	if c == nil {
+		return handleCommand(ctx, doc)
 	}
 	if last, ok := c.Context().(lastWrite); ok {
 		c.SetContext(nil)
@@ -188,7 +188,7 @@ func forward(conn Conn, op int32, doc bson.D) bson.Raw {
 			return encodeReply(bson.M{"ok": 1, "n": last.n, "err": nil})
 		}
 	}
-	result := messageHandle(doc)
+	result := handleCommand(ctx, doc)
 	if op == OP_INSERT || op == OP_UPDATE || op == OP_DELETE {
 		n, _ := result.Lookup("n").AsInt64OK()
 		last := lastWrite{n: int32(n)}
