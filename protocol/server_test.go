@@ -202,7 +202,18 @@ func FuzzDecodeCommand(f *testing.F) {
 	insert := document(f, bson.D{{Key: "insert", Value: "items"}})
 	f.Add(OP_MSG, append(msgBody(insert), sequence("documents", ping)...))
 	f.Add(OP_MSG, make([]byte, 4))
+	f.Add(OP_MSG, msgBody(document(f, bson.D{{Key: "find", Value: "orders"}, {Key: "$db", Value: "shop"}})))
+	f.Add(OP_KILL_CURSORS, binary.LittleEndian.AppendUint64(binary.LittleEndian.AppendUint32(make([]byte, 4), 1), 42))
 	f.Fuzz(func(t *testing.T, op int32, body []byte) {
+		packet := frame(op, body)
+		if c, ok := InspectCommand(packet); ok {
+			if c.Name == "killCursors" {
+				c.SplitKills(packet, func(id int64) bool { return id == 42 })
+			}
+			if c.CanServeRead() && (!c.Read || c.Database == "" || c.BSON.Validate() != nil) {
+				t.Fatalf("invalid routed command for opcode %d", op)
+			}
+		}
 		req, err := decodeCommand(op, body)
 		if e, envelopeErr := readEnvelope(op, body); envelopeErr == nil {
 			if raw, database, name := e.driverCommand(); raw != nil {

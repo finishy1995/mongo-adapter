@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"net"
 	"os"
+	"sync"
 	"time"
 
 	"finishy1995/mongo-adapter/library/log"
@@ -27,6 +28,7 @@ type Relay struct {
 	IdleWake   time.Duration
 	writes     list.List // one ingress loop owns write admission across all sockets
 	waker      idleLoop
+	readers    sync.WaitGroup
 }
 
 type pair struct {
@@ -40,6 +42,12 @@ type pair struct {
 	sending         bool
 	up              direction
 	active          *delivery
+	// Split mode serializes commands only within this socket so a target
+	// result cannot overtake an earlier legacy response or vice versa.
+	waiting    bool
+	waitID     uint32
+	cancelRead context.CancelFunc
+	mergeKills []byte
 }
 
 type upstreamSocket struct {
@@ -53,7 +61,9 @@ func (r *Relay) ListenAndServe(address string) error {
 
 func (r *Relay) ListenAndServeContext(ctx context.Context, address string, ready func()) error {
 	log.Infof("Starting raw primary relay on %s with asynchronous verification", address)
-	return run(ctx, address, r, ready, gnet.WithNumEventLoop(1))
+	err := run(ctx, address, r, ready, gnet.WithNumEventLoop(1))
+	r.readers.Wait()
+	return err
 }
 
 func (r *Relay) OnBoot(eng gnet.Engine) gnet.Action {
@@ -97,6 +107,9 @@ func (r *Relay) OnOpen(c gnet.Conn) ([]byte, gnet.Action) {
 		}
 		if !r.flush(p) {
 			return nil, gnet.Close
+		}
+		if r.Mirror.SplitReads() {
+			p.resume()
 		}
 		return nil, gnet.None
 	}
@@ -144,6 +157,9 @@ func (r *Relay) OnClose(c gnet.Conn, _ error) gnet.Action {
 	p.closed = true
 	r.waker.close()
 	p.cancel()
+	if p.cancelRead != nil {
+		p.cancelRead()
+	}
 	if p.stopRetire != nil {
 		p.stopRetire()
 	}
@@ -224,6 +240,12 @@ func (r *Relay) OnTraffic(c gnet.Conn) gnet.Action {
 	}
 	fromClient := c == p.client
 	for {
+		if fromClient && r.Mirror.SplitReads() && (p.primary == nil || p.waiting) {
+			if c.InboundBuffered() > 2*protocol.MaxMessageSize {
+				return gnet.Close
+			}
+			return gnet.None
+		}
 		frame, err := peekFrame(c)
 		if err != nil {
 			return gnet.Close
@@ -246,9 +268,7 @@ func (p *pair) send(peer gnet.Conn, frame []byte, id uint32, request bool, name 
 	p.sending = true
 	n, err := peer.Write(frame)
 	p.sending = false
-	if !p.stream.CanForward(id, request, name) {
-		p.stream.Capture(frame, request, name, nil)
-	}
+	p.stream.Forwarded(frame, id, request, name)
 	if p.closed {
 		p.stream.Close()
 		return false
@@ -266,13 +286,24 @@ func (r *Relay) forward(p *pair, frame []byte, fromClient bool) bool {
 		id = binary.LittleEndian.Uint32(frame[4:])
 		name, _ = protocol.CommandName(frame)
 	}
-	if r.ReplicaSet != nil {
+	if r.ReplicaSet != nil || protocol.IsHandshake(name) || len(p.hellos) > 0 {
 		frame = r.discovery(p, frame, id, fromClient, name)
 		if frame == nil {
 			return false
 		}
 	}
 	if !fromClient {
+		if p.waiting && p.cancelRead == nil && p.waitID == id {
+			if p.mergeKills != nil {
+				frame = protocol.MergeKills(frame, p.mergeKills)
+				p.mergeKills = nil
+				if frame == nil {
+					return false
+				}
+			}
+			p.waiting = false
+			p.resume()
+		}
 		ok := p.send(p.client, frame, id, false, "")
 		if !p.closed && p.active != nil && p.active.id == id {
 			r.writes.Remove(p.active.write)
@@ -282,6 +313,15 @@ func (r *Relay) forward(p *pair, frame []byte, fromClient bool) bool {
 		return ok
 	}
 
+	if r.Mirror.SplitReads() {
+		if cmd, target := r.Mirror.RouteRead(frame, name); target {
+			r.startRead(p, cmd)
+			return true
+		}
+		if !protocol.NoReply(frame) && int32(binary.LittleEndian.Uint32(frame[12:])) != protocol.OP_KILL_CURSORS {
+			p.waitID, p.waiting = id, true
+		}
+	}
 	read, known := protocol.MirrorRead(name)
 	write := known && !read
 	queued := p.primary == nil || len(p.up.queue) != 0 || write && r.writes.Len() != 0
@@ -333,6 +373,12 @@ func (r *Relay) discovery(p *pair, frame []byte, id uint32, request bool, name s
 		return frame
 	}
 	delete(p.hellos, id)
+	if r.Mirror != nil {
+		r.Mirror.ObserveHello(frame)
+	}
+	if r.ReplicaSet == nil {
+		return frame
+	}
 	out, more := protocol.ReplicaHello(frame, r.ReplicaSet.name, r.Expose)
 	if more {
 		next := binary.LittleEndian.Uint32(frame[4:])
@@ -342,4 +388,67 @@ func (r *Relay) discovery(p *pair, frame []byte, id uint32, request bool, name s
 		p.hellos[next] = struct{}{}
 	}
 	return out
+}
+
+func (p *pair) resume() {
+	if !p.closed && p.client.InboundBuffered() > 0 {
+		_ = p.client.Wake(nil)
+	}
+}
+
+func (r *Relay) startRead(p *pair, cmd protocol.RoutedCommand) {
+	ctx, cancel := context.WithCancel(context.Background())
+	p.waiting, p.cancelRead = true, cancel
+	loop := p.client.EventLoop()
+	start := time.Now()
+	r.readers.Go(func() {
+		reply := r.Mirror.Read(ctx, cmd)
+		if ctx.Err() != nil {
+			return
+		}
+		err := loop.Execute(ctx, gnet.RunnableFunc(func(context.Context) error {
+			if p.closed {
+				return nil
+			}
+			cancel()
+			p.cancelRead = nil
+			if p.term != nil && p.term.Err() != nil {
+				_ = p.client.Close()
+				return nil
+			}
+			if cmd.LegacyKill != nil {
+				p.waitID = uint32(cmd.ID)
+				p.mergeKills = reply
+				name := cmd.Name
+				if cmd.Op == protocol.OP_KILL_CURSORS {
+					name = ""
+				}
+				if !p.send(p.primary, cmd.LegacyKill, p.waitID, true, name) {
+					_ = p.client.Close()
+					return nil
+				}
+				if cmd.Op != protocol.OP_KILL_CURSORS {
+					return nil
+				}
+			} else if cmd.Op != protocol.OP_KILL_CURSORS {
+				if len(reply) == 0 {
+					_ = p.client.Close()
+					return nil
+				}
+				if n, err := p.client.Write(reply); err != nil || n != len(reply) {
+					_ = p.client.Close()
+					return nil
+				}
+				if r.Hook != nil {
+					protocol.ObserveReply(r.Hook, cmd.Name, time.Since(start), reply)
+				}
+			}
+			p.waiting = false
+			p.resume()
+			return nil
+		}))
+		if err != nil {
+			_ = p.client.Close()
+		}
+	})
 }

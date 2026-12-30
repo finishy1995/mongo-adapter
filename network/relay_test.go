@@ -52,7 +52,8 @@ func startRelayAt(t *testing.T, primary, target, dir string) *testRelay {
 func startTestRelay(t *testing.T, relay *Relay, target, dir string) *testRelay {
 	t.Helper()
 	return startConfiguredRelay(t, relay, target, mirror.Config{
-		OplogDir: dir, Primary: relay.Primary, Capacity: 256, MaxBytes: 128 << 20, Timeout: 5 * time.Second, Retries: 1,
+		CompareReads: true, // original shadow comparison and restart tests
+		OplogDir:     dir, Primary: relay.Primary, Capacity: 256, MaxBytes: 128 << 20, Timeout: 5 * time.Second, Retries: 1,
 	})
 }
 
@@ -85,6 +86,7 @@ func startConfiguredRelay(t *testing.T, relay *Relay, target string, cfg mirror.
 		}
 		select {
 		case err := <-done:
+			r.readers.Wait()
 			if err != nil {
 				t.Error(err)
 			}

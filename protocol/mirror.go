@@ -185,6 +185,10 @@ func DecodeMirror(frame, reply []byte) (MirrorCommand, bson.Raw, string) {
 	return cmd, source, ""
 }
 
+// AcceptedReply includes partially successful batches. Commands rejected by
+// the source are never dispatched to the target.
+func AcceptedReply(frame []byte) bool { return commandOK(ReplyDocument(frame, false)) }
+
 // ReplyDocument understands OP_MSG, OP_QUERY command replies and single-batch
 // collection OP_REPLY. Non-command legacy replies need a cursor envelope.
 func ReplyDocument(frame []byte, legacy bool) bson.Raw {
@@ -231,6 +235,10 @@ func ReplyDocument(frame []byte, legacy bool) bson.Raw {
 // Restrict replay to finite read-only pipelines. In particular, executing
 // $out or $merge again during a consistency recheck would mutate the target.
 func aggregateOrder(raw bson.Raw) (bool, string) {
+	return checkAggregate(raw, true)
+}
+
+func checkAggregate(raw bson.Raw, compare bool) (bool, string) {
 	if raw.Lookup("aggregate").Type != bson.TypeString || raw.Lookup("explain").Type != 0 {
 		return false, "unsupported_aggregate"
 	}
@@ -262,7 +270,7 @@ func aggregateOrder(raw bson.Raw) (bool, string) {
 		case "$group", "$count", "$sortByCount", "$bucket", "$bucketAuto":
 			sorted = false
 		case "$skip", "$limit":
-			if !sorted {
+			if compare && !sorted {
 				return false, "unstable_page"
 			}
 		case "$match", "$project", "$addFields", "$set", "$unset", "$replaceRoot", "$replaceWith", "$unwind", "$lookup", "$facet":

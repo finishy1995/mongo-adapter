@@ -20,16 +20,18 @@ const (
 )
 
 type Config struct {
-	Capacity      int
-	MaxBytes      int64
-	FlushInterval time.Duration
-	FlushRecords  int
-	FlushBytes    int64
-	Timeout       time.Duration
-	Retries       int
-	Lag           time.Duration
-	OplogDir      string
-	Primary       string
+	TargetReadPercent int
+	CompareReads      bool
+	Capacity          int
+	MaxBytes          int64
+	FlushInterval     time.Duration
+	FlushRecords      int
+	FlushBytes        int64
+	Timeout           time.Duration
+	Retries           int
+	Lag               time.Duration
+	OplogDir          string
+	Primary           string
 }
 
 type stop struct {
@@ -42,6 +44,10 @@ type stop struct {
 }
 
 type Verifier struct {
+	applied                            atomic.Uint64
+	latency                            writeLatency
+	checker                            checker
+	reads                              readRouter
 	cfg                                Config
 	execute                            executeFunc
 	ping                               func(context.Context) error
@@ -84,7 +90,8 @@ func openVerifier(cfg Config, target string) (*Verifier, error) {
 	if cfg.FlushBytes == 0 {
 		cfg.FlushBytes = DefaultFlushBytes
 	}
-	if cfg.Capacity < 1 || cfg.Capacity > 1000000 || cfg.MaxBytes < 1 || cfg.Timeout <= 0 || cfg.Lag < 0 || cfg.Retries < 0 ||
+	if cfg.TargetReadPercent < 0 || cfg.TargetReadPercent > 100 || cfg.CompareReads && cfg.TargetReadPercent != 0 ||
+		cfg.Capacity < 1 || cfg.Capacity > 1000000 || cfg.MaxBytes < 1 || cfg.Timeout <= 0 || cfg.Lag < 0 || cfg.Retries < 0 ||
 		cfg.FlushInterval < 0 || cfg.FlushRecords < 0 || cfg.FlushBytes < 0 {
 		return nil, errors.New("invalid mirror limits")
 	}
@@ -97,9 +104,14 @@ func openVerifier(cfg Config, target string) (*Verifier, error) {
 	v := &Verifier{cfg: cfg, log: l, scans: make(map[cursorKey]*scan), changes: make(map[cursorKey]*scan),
 		ready: make(chan struct{}, 1)}
 	v.buffer.records = make(chan record, 2*cfg.Capacity)
+	v.buffer.live = make(map[uint64]*operation)
 	v.buffer.timer = time.NewTimer(cfg.FlushInterval)
 	v.buffer.timer.Stop()
 	if err := l.restore(v); err != nil {
+		_ = l.db.Close()
+		return nil, err
+	}
+	if err := v.checker.open(l.db); err != nil {
 		_ = l.db.Close()
 		return nil, err
 	}
@@ -121,9 +133,15 @@ func (v *Verifier) start(exec executeFunc, disconnect func(context.Context) erro
 		v.persistStop()
 		cancel()
 	}
+	v.buffer.replaying = true
 	v.workers.Go(v.recordLoop)
+	v.workers.Go(v.checker.run)
+	if v.SplitReads() {
+		v.workers.Go(func() { v.reads.maintain(ctx) })
+	}
 	v.workers.Go(func() {
 		defer v.disconnectTarget()
+		defer v.finishReplay()
 		v.run(ctx)
 	})
 	v.workers.Go(func() {
@@ -202,6 +220,7 @@ func (v *Verifier) FinishCapture() {
 	b.mu.Lock()
 	if !b.done {
 		b.done = true
+		close(v.checker.queue)
 		b.timer.Reset(0)
 	}
 	b.mu.Unlock()
@@ -220,8 +239,8 @@ func (v *Verifier) Close() {
 func (v *Verifier) closeLog() {
 	// Only a complete drain may clear the crash marker. Retain it on any
 	// failure, including a failure to write the more specific stop reason.
-	if !v.halted() && v.unflushed.Load() == 0 {
-		if err := v.log.mark(captureKey, nil); err != nil {
+	if !v.halted() && v.unflushed.Load() == 0 && v.checkpoint.Load() == v.applied.Load() {
+		if err := v.log.endCapture(v.applied.Load()); err != nil {
 			log.Errorf("[MIRROR] cannot mark clean shutdown, verification will stop on restart")
 		}
 	}
@@ -231,11 +250,15 @@ func (v *Verifier) closeLog() {
 }
 
 type Stats struct {
+	SyncStats
+	Reads         ReadStats     `json:"reads"`
+	Compatibility CheckStats    `json:"compatibility"`
 	Pending       int64         `json:"pending"`
 	Unflushed     int64         `json:"unflushed"`
 	Bytes         int64         `json:"bytes"`
 	Lag           time.Duration `json:"-"`
 	Sequence      uint64        `json:"seq"`
+	Applied       uint64        `json:"applied"`
 	Checkpoint    uint64        `json:"checkpoint"`
 	Matched       int64         `json:"matched"`
 	Recovered     int64         `json:"recovered"`
@@ -256,7 +279,9 @@ type Stats struct {
 
 func (v *Verifier) Stats() Stats {
 	s := Stats{
-		Sequence: v.sequence.Load(), Checkpoint: v.checkpoint.Load(),
+		SyncStats: v.latency.stats(),
+		Reads:     v.readStats(), Compatibility: v.checker.stats(),
+		Sequence: v.sequence.Load(), Applied: v.applied.Load(), Checkpoint: v.checkpoint.Load(),
 		Pending: v.pending.Load(), Unflushed: v.unflushed.Load(), Bytes: v.bytes.Load(), Lag: time.Duration(v.lag.Load()),
 		Matched: v.matched.Load(), Recovered: v.recovered.Load(), Different: v.different.Load(),
 		Suspect: v.suspect.Load(), Drift: v.drift.Load(), Repaired: v.repairs.Load(), Skipped: v.skipped.Load(),
@@ -272,6 +297,8 @@ func (v *Verifier) Stats() Stats {
 
 func (v *Verifier) report() {
 	s := v.Stats()
+	log.Infof("[SYNC] applied=%d sync_lag_ms=%.3f last_sync_ms=%.3f max_sync_ms=%.3f slow_writes=%d warning=%q", s.Applied, s.SyncLagMS, s.LastSyncMS, s.MaxSyncMS, s.SlowWrites, s.SyncWarning)
+	log.Infof("[READ] legacy=%d target=%d fallback=%d errors=%d checked=%d risks=%d dropped=%d unflushed=%d", s.Reads.Legacy, s.Reads.Target, s.Reads.Fallback, s.Reads.Errors, s.Compatibility.Scanned, s.Compatibility.Hits, s.Compatibility.Dropped, s.Compatibility.Unflushed)
 	log.Infof("[MIRROR] seq=%d checkpoint=%d pending=%d unflushed=%d bytes=%d lag=%s matched=%d recovered=%d different=%d repaired=%d suspect=%d drift=%d skipped=%d dropped=%d failed=%d uncertain=%d retries=%d rechecks=%d gap=%t stop=%s",
 		s.Sequence, s.Checkpoint, s.Pending, s.Unflushed, s.Bytes, s.Lag.Round(time.Millisecond), s.Matched, s.Recovered, s.Different, s.Repaired, s.Suspect, s.Drift,
 		s.Skipped, s.Dropped, s.Failed, s.Uncertain, s.Retries, s.Rechecks, s.Gap, s.StopReason)
@@ -289,9 +316,10 @@ func (v *Verifier) run(ctx context.Context) {
 		case <-v.ready:
 		}
 		for ctx.Err() == nil {
-			op, err := v.log.head(v.restored)
+			seq := v.applied.Load() + 1
+			op, err := v.nextOperation(seq)
 			if err != nil {
-				v.trip(0, "oplog_read")
+				v.trip(seq, "oplog_read")
 				return
 			}
 			if op == nil {
@@ -300,16 +328,28 @@ func (v *Verifier) run(ctx context.Context) {
 			if !v.process(ctx, op) {
 				return
 			}
-			if err := v.log.complete(op.seq, v.changes); err != nil {
-				v.trip(op.seq, "oplog_checkpoint")
-				return
-			}
-			clear(v.changes)
-			v.checkpoint.Store(op.seq)
-			v.bytes.Add(-int64(len(op.request) + len(op.reply)))
-			v.pending.Add(-1)
+			v.latency.finish(op)
+			v.retire(op)
 		}
 	}
+}
+
+// Only records from a previous clean shutdown require a database read.
+// Live traffic and its completion use the same immutable frames as the
+// independent log writer. A missing reply always blocks the next sequence.
+func (v *Verifier) nextOperation(seq uint64) (*operation, error) {
+	if seq <= v.restored {
+		return v.log.next(seq, v.restored)
+	}
+	b := &v.buffer
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	op := b.live[seq]
+	if op == nil || op.ready.IsZero() {
+		return nil, nil
+	}
+	delete(b.live, seq)
+	return op, nil
 }
 
 // Returning true permits a durable acknowledgement. A stopped or interrupted
@@ -334,6 +374,12 @@ func (v *Verifier) process(ctx context.Context, op *operation) bool {
 		}
 		return true
 	}
+	// A window upgraded from comparison mode may contain old reads.
+	if cmd.Read && !v.cfg.CompareReads {
+		v.expireScans(true)
+		v.skipped.Add(1)
+		return true
+	}
 	if !cmd.Read {
 		if source.Lookup("writeConcernError").Type != 0 {
 			v.trip(op.seq, "primary_write_concern")
@@ -353,18 +399,16 @@ func (v *Verifier) process(ctx context.Context, op *operation) bool {
 	}
 	lag := max(v.cfg.Lag, time.Since(op.ready))
 	v.lag.Store(int64(lag))
-	if !cmd.Read {
-		// A restart between dispatch and checkpoint cannot determine whether
-		// a non-idempotent mutation committed. Fence the entire batch.
-		if err := v.log.mark(dispatchKey, idKey(op.seq)); err != nil {
-			v.trip(op.seq, "oplog_dispatch")
-			return false
-		}
+	if !cmd.Read && !v.log.covers(op.seq) {
+		v.trip(op.seq, "missing_dispatch_fence")
+		return false
 	}
+	// The durable startup reservation covers this mutation and stays
+	// armed through every retry and checkpoint until clean shutdown.
 	for pass := 0; ; pass++ {
 		target, uncertain, failed := v.attempt(ctx, cmd)
 		if failed {
-			return v.executionFailed(ctx, op, cmd, uncertain)
+			return v.executionFailed(ctx, op, uncertain)
 		}
 		diff, comparable := compare(cmd, source, target)
 		if !comparable {
@@ -410,7 +454,7 @@ func (v *Verifier) process(ctx context.Context, op *operation) bool {
 		log.Warnf("[MIRROR] seq=%d command=%s rule=%s action=try_repair", op.seq, cmd.Name, rule)
 		check, uncertain, failed := v.attempt(ctx, fixed)
 		if failed {
-			return v.executionFailed(ctx, op, cmd, uncertain)
+			return v.executionFailed(ctx, op, uncertain)
 		}
 		if d, ok := compare(cmd, source, check); !ok || d != "" {
 			v.trip(op.seq, "repair_mismatch")
@@ -422,19 +466,12 @@ func (v *Verifier) process(ctx context.Context, op *operation) bool {
 	}
 }
 
-func (v *Verifier) executionFailed(ctx context.Context, op *operation, cmd protocol.MirrorCommand, uncertain bool) bool {
+func (v *Verifier) executionFailed(ctx context.Context, op *operation, uncertain bool) bool {
 	if uncertain {
 		v.uncertain.Add(1)
 		v.failed.Add(1)
 		v.trip(op.seq, "unconfirmed_target_write")
-	} else if ctx.Err() != nil {
-		// No bytes were sent for this write, or the operation is read-only.
-		if !cmd.Read {
-			if err := v.log.mark(dispatchKey, nil); err != nil {
-				v.trip(op.seq, "oplog_dispatch")
-			}
-		}
-	} else {
+	} else if ctx.Err() == nil {
 		v.failed.Add(1)
 		v.trip(op.seq, "retries_exhausted")
 	}
@@ -445,10 +482,10 @@ func (v *Verifier) attempt(ctx context.Context, cmd protocol.MirrorCommand) (rep
 	if len(cmd.Parts) > 1 {
 		return v.writeBatch(ctx, cmd)
 	}
-	return v.attemptPart(ctx, cmd, false)
+	return v.attemptPart(ctx, cmd)
 }
 
-func (v *Verifier) attemptPart(ctx context.Context, cmd protocol.MirrorCommand, partial bool) (reply bson.Raw, uncertain, failed bool) {
+func (v *Verifier) attemptPart(ctx context.Context, cmd protocol.MirrorCommand) (reply bson.Raw, uncertain, failed bool) {
 	for n := 0; ; n++ {
 		if ctx.Err() != nil {
 			return nil, false, true
@@ -470,19 +507,7 @@ func (v *Verifier) attemptPart(ctx context.Context, cmd protocol.MirrorCommand, 
 		if n >= v.cfg.Retries {
 			return nil, false, true
 		}
-		// A restart during backoff is safe if the driver confirmed that
-		// nothing was sent. Later chunks must retain the original fence.
-		reset := !cmd.Read && !partial
-		seq := v.checkpoint.Load() + 1
-		if reset && v.log.mark(dispatchKey, nil) != nil {
-			v.trip(seq, "oplog_dispatch")
-			return nil, false, true
-		}
 		if !wait(ctx, time.Second<<min(n, 3)) {
-			return nil, false, true
-		}
-		if reset && v.log.mark(dispatchKey, idKey(seq)) != nil {
-			v.trip(seq, "oplog_dispatch")
 			return nil, false, true
 		}
 		v.retries.Add(1)

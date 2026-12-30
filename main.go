@@ -8,6 +8,8 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -40,7 +42,9 @@ func parseConfig(args []string, stderr io.Writer) (config, error) {
 	flags.StringVar(&cfg.listen, "listen", "0.0.0.0:27017", "local listen address")
 	flags.StringVar(&cfg.expose, "expose", "127.0.0.1:27017", "address advertised to clients")
 	flags.StringVar(&cfg.logLevel, "loglevel", "INFO", "DEBUG, INFO, WARN, ERROR")
-	flags.StringVar(&cfg.mirrorURI, "mirror-uri", "", "independent validation MongoDB URI (enables raw primary relay)")
+	flags.StringVar(&cfg.mirrorURI, "mirror-uri", "", "independent target MongoDB URI (enables raw primary relay)")
+	split := flags.String("read-split", "100:0", "legacy:target read percentages, e.g. 30:70 (target reads share the mirror identity, trusted clients only)")
+	flags.BoolVar(&cfg.mirror.CompareReads, "mirror-compare-reads", false, "also replay legacy reads for result comparison (requires 100:0)")
 	flags.DurationVar(&cfg.relayIdleWake, "relay-idle-wake", 0, "local idle event loop wake interval in either mode (0 disables, consumes extra CPU)")
 	flags.StringVar(&cfg.mirror.OplogDir, "mirror-oplog", ".mongo-adapter", "durable oplog directory for this primary and target")
 	flags.IntVar(&cfg.mirror.Capacity, "mirror-queue", 4096, "maximum outstanding mirror operations")
@@ -74,6 +78,16 @@ func parseConfig(args []string, stderr io.Writer) (config, error) {
 		return cfg, errors.New("-relay-idle-wake must be non-negative")
 	}
 	var err error
+	cfg.mirror.TargetReadPercent, err = parseSplit(*split)
+	if err != nil {
+		return cfg, err
+	}
+	if cfg.mirror.TargetReadPercent > 0 && cfg.mirror.CompareReads {
+		return cfg, errors.New("-mirror-compare-reads requires -read-split=100:0")
+	}
+	if cfg.mirrorURI == "" && (cfg.mirror.TargetReadPercent > 0 || cfg.mirror.CompareReads) {
+		return cfg, errors.New("read splitting and comparison require -mirror-uri")
+	}
 	if cfg.mirrorURI != "" {
 		var explicitExpose bool
 		flags.Visit(func(f *flag.Flag) {
@@ -105,6 +119,21 @@ func parseConfig(args []string, stderr io.Writer) (config, error) {
 	}
 	cfg.metrics, err = plugins.New(*names)
 	return cfg, err
+}
+
+func parseSplit(value string) (int, error) {
+	parts := strings.Fields(value)
+	if strings.Contains(value, ":") {
+		parts = strings.Split(value, ":")
+	}
+	if len(parts) == 2 {
+		legacy, a := strconv.ParseUint(strings.TrimSpace(parts[0]), 10, 8)
+		target, b := strconv.ParseUint(strings.TrimSpace(parts[1]), 10, 8)
+		if a == nil && b == nil && legacy+target == 100 {
+			return int(target), nil
+		}
+	}
+	return 0, errors.New("-read-split expects two non-negative legacy:target percentages totaling 100")
 }
 
 // Apply only file defaults so flags win regardless of their position. YAML

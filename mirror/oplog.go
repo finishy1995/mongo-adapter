@@ -22,6 +22,9 @@ import (
 // fallback when the configured volume is missing or unwritable.
 type oplog struct {
 	db *bolt.DB
+	// Immutable after startup. Nonzero only AFTER the window-wide
+	// dispatch reservation has been synchronously committed.
+	dispatchFrom uint64
 }
 
 var (
@@ -32,6 +35,7 @@ var (
 	identityKey   = []byte("identity-v1")
 	checkpointKey = []byte("checkpoint")
 	dispatchKey   = []byte("dispatch")
+	windowKey     = []byte("dispatch-window-v1")
 	captureKey    = []byte("async-capture-open")
 	stopKey       = []byte("resync-required")
 	errRecord     = errors.New("invalid mirror oplog record")
@@ -102,13 +106,48 @@ func openOplog(dir, primary, target string) (*oplog, error) {
 // Reserve the verification window before accepting traffic. A crash can
 // leave no trace of a forwarded request, even when seq == checkpoint.
 func (l *oplog) beginCapture(v *Verifier) error {
-	return l.db.Update(func(tx *bolt.Tx) error {
+	first := v.checkpoint.Load() + 1
+	if first == 0 {
+		return errRecord
+	}
+	err := l.db.Update(func(tx *bolt.Tx) error {
 		m := tx.Bucket(metaBucket)
-		if m.Get(captureKey) != nil {
+		if m.Get(captureKey) != nil || m.Get(windowKey) != nil {
 			v.stopped.Store(&stop{seq: v.sequence.Load() + 1, reason: "unclean_shutdown"})
 			return nil
 		}
+		// Reserve [first, MaxUint64] before any target mutation, including
+		// replay of previously committed records. A crash anywhere in this
+		// interval makes automatic replay unsafe, even with an empty log.
+		if err := m.Put(windowKey, checked(append(idKey(first), idKey(^uint64(0))...))); err != nil {
+			return err
+		}
 		return m.Put(captureKey, []byte{1})
+	})
+	if err == nil && !v.halted() {
+		l.dispatchFrom = first
+	}
+	return err
+}
+
+func (l *oplog) covers(seq uint64) bool {
+	return l.dispatchFrom != 0 && seq >= l.dispatchFrom
+}
+
+// Called only after listener, replay and all journal workers have stopped.
+// Never disarm the durable fence when progress is ahead of the checkpoint.
+func (l *oplog) endCapture(applied uint64) error {
+	return l.db.Update(func(tx *bolt.Tx) error {
+		m := tx.Bucket(metaBucket)
+		reservation, err := unpack(m.Get(windowKey))
+		if err != nil || l.dispatchFrom == 0 || !bytes.Equal(reservation, append(idKey(l.dispatchFrom), idKey(^uint64(0))...)) ||
+			!bytes.Equal(m.Get(checkpointKey), idKey(applied)) || m.Get(captureKey) == nil || m.Get(stopKey) != nil || m.Get(dispatchKey) != nil {
+			return errRecord
+		}
+		if err := m.Delete(windowKey); err != nil {
+			return err
+		}
+		return m.Delete(captureKey)
 	})
 }
 
@@ -146,6 +185,12 @@ func (e record) wire() []byte {
 }
 
 func (l *oplog) append(batch ...record) error {
+	return l.commit(batch, progress{})
+}
+
+// Only the background journal writer calls commit during normal operation.
+// Save responses and any already verified prefix in one atomic transaction.
+func (l *oplog) commit(batch []record, p progress) error {
 	return l.db.Update(func(tx *bolt.Tx) error {
 		req := tx.Bucket(requestBucket)
 		var replies *bolt.Bucket
@@ -173,6 +218,9 @@ func (l *oplog) append(batch ...record) error {
 				return err
 			}
 		}
+		if p.last != 0 {
+			return completeRange(tx, p.first, p.last, p.changes)
+		}
 		return nil
 	})
 }
@@ -187,6 +235,7 @@ func (l *oplog) restore(v *Verifier) error {
 		}
 		last := binary.BigEndian.Uint64(m.Get(checkpointKey))
 		v.checkpoint.Store(last)
+		v.applied.Store(last)
 		v.sequence.Store(requests.Sequence())
 		if marker := m.Get(stopKey); marker != nil {
 			data, err := unpack(marker)
@@ -224,6 +273,9 @@ func (l *oplog) restore(v *Verifier) error {
 					return errRecord
 				}
 				v.bytes.Add(int64(len(raw) - replyMetadataSize))
+				if !read {
+					v.latency.observe(last, raw)
+				}
 			}
 			v.pending.Add(1)
 			v.bytes.Add(int64(len(request)))
@@ -253,16 +305,31 @@ func (l *oplog) restore(v *Verifier) error {
 // Peek only the oldest admitted ID. A later response can never overtake an
 // earlier request, even if their acknowledgements arrive in reverse order.
 func (l *oplog) head(restored uint64) (*operation, error) {
+	return l.next(0, restored)
+}
+
+// Read only the next contiguous record. Never hold a bbolt read transaction
+// across a driver call, and never skip a missing reply to fill a batch.
+func (l *oplog) next(want, restored uint64) (*operation, error) {
 	var op *operation
 	err := l.db.View(func(tx *bolt.Tx) error {
-		k, data := tx.Bucket(requestBucket).Cursor().First()
-		if k == nil {
+		requests := tx.Bucket(requestBucket)
+		seq := want
+		if seq == 0 {
+			last := tx.Bucket(metaBucket).Get(checkpointKey)
+			if len(last) != 8 {
+				return errRecord
+			}
+			seq = binary.BigEndian.Uint64(last) + 1
+		}
+		if seq > requests.Sequence() {
 			return nil
 		}
-		if len(k) != 8 {
+		k := idKey(seq)
+		data := requests.Get(k)
+		if data == nil {
 			return errRecord
 		}
-		seq := binary.BigEndian.Uint64(k)
 		reply := tx.Bucket(replyBucket).Get(k)
 		if reply == nil && seq > restored {
 			return nil
@@ -310,37 +377,48 @@ type savedScan struct {
 // Commit cursor changes, completion and reclamation in the same transaction.
 // A crash either preserves the old batch and its input, or the new checkpoint.
 func (l *oplog) complete(seq uint64, changes map[cursorKey]*scan) error {
-	return l.db.Update(func(tx *bolt.Tx) error {
-		k := idKey(seq)
-		m := tx.Bucket(metaBucket)
-		if !bytes.Equal(m.Get(checkpointKey), idKey(seq-1)) {
-			return errRecord
-		}
-		for key, s := range changes {
-			scans := tx.Bucket(scanBucket)
-			id := append(idKey(uint64(key.id)), key.db+"\x00"+key.collection...)
-			if s == nil {
-				if err := scans.Delete(id); err != nil {
-					return err
-				}
-				continue
-			}
-			p, err := bson.Marshal(savedScan{key.db, key.collection, key.id, s.query, s.docs, s.bytes, s.updated, s.overlap})
-			if err != nil {
+	return l.commit(nil, progress{first: seq, last: seq, changes: changes})
+}
+
+func completeRange(tx *bolt.Tx, first, last uint64, changes map[cursorKey]*scan) error {
+	m := tx.Bucket(metaBucket)
+	if first > last || !bytes.Equal(m.Get(checkpointKey), idKey(first-1)) {
+		return errRecord
+	}
+	for key, s := range changes {
+		scans := tx.Bucket(scanBucket)
+		id := append(idKey(uint64(key.id)), key.db+"\x00"+key.collection...)
+		if s == nil {
+			if err := scans.Delete(id); err != nil {
 				return err
 			}
-			if err := scans.Put(id, checked(p)); err != nil {
-				return err
-			}
+			continue
 		}
-		for _, bucket := range [][]byte{requestBucket, replyBucket} {
-			if err := tx.Bucket(bucket).Delete(k); err != nil {
-				return err
-			}
-		}
-		if err := m.Delete(dispatchKey); err != nil {
+		p, err := bson.Marshal(savedScan{key.db, key.collection, key.id, s.query, s.docs, s.bytes, s.updated, s.overlap})
+		if err != nil {
 			return err
 		}
-		return m.Put(checkpointKey, k)
-	})
+		if err := scans.Put(id, checked(p)); err != nil {
+			return err
+		}
+	}
+	requests, replies := tx.Bucket(requestBucket), tx.Bucket(replyBucket)
+	for seq := first; ; seq++ {
+		k := idKey(seq)
+		if requests.Get(k) == nil {
+			return errRecord
+		}
+		if err := requests.Delete(k); err != nil {
+			return err
+		}
+		if err := replies.Delete(k); err != nil {
+			return err
+		}
+		if seq == last {
+			break
+		}
+	}
+	// Neither a partial nor a full checkpoint may clear the window
+	// reservation. Only endCapture can release the dispatch fence.
+	return m.Put(checkpointKey, idKey(last))
 }

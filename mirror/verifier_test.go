@@ -15,7 +15,7 @@ import (
 )
 
 func testConfig() Config {
-	return Config{Capacity: 16, MaxBytes: 1 << 20, Timeout: 10 * time.Second, Retries: 2}
+	return Config{Capacity: 16, MaxBytes: 1 << 20, Timeout: 10 * time.Second, Retries: 2, CompareReads: true}
 }
 
 func raw(d any) bson.Raw {
@@ -100,8 +100,7 @@ func TestReadRecheckBlocksLaterOpsAcrossSockets(t *testing.T) {
 			time.Sleep(2500 * time.Millisecond)
 			synctest.Wait()
 			submit(a, 2, command("update"), count(1))
-			// Collection time now contributes to measured lag. Anchor the
-			// assertion to the first mismatch and the actual recheck deadline.
+			// Anchor the assertion to the first mismatch and actual deadline.
 			lag := v.Stats().Lag
 			if firstMismatch.IsZero() || lag < 2400*time.Millisecond || lag > 2600*time.Millisecond {
 				t.Fatalf("unexpected recheck start or lag: %v %v", firstMismatch, lag)
@@ -120,6 +119,12 @@ func TestReadRecheckBlocksLaterOpsAcrossSockets(t *testing.T) {
 				}
 				return
 			}
+			if got.Applied != 3 || got.Checkpoint != 1 {
+				t.Fatalf("expected in-memory progress before checkpoint: %+v", got)
+			}
+			time.Sleep(DefaultFlushInterval)
+			synctest.Wait()
+			got = v.Stats()
 			if !slices.Equal(calls, []string{"insert", "count", "count", "update"}) || got.Matched != 2 ||
 				got.Recovered+got.Different != 1 || (got.Recovered == 1) != recoverable || got.Pending != 0 || got.Bytes != 0 {
 				t.Fatalf("unexpected calls or outcome: %v %+v", calls, got)

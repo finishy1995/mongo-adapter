@@ -43,12 +43,19 @@ func TestJournalFlushTriggers(t *testing.T) {
 					// Adding the reply must not reset the first record's timer.
 					time.Sleep(time.Second/2 - time.Nanosecond)
 					synctest.Wait()
-					if st := v.Stats(); st.Unflushed != 2 || st.Matched != 0 {
-						t.Fatalf("early flush or replay: %+v", st)
+					if st := v.Stats(); st.Unflushed != 2 || st.Applied != 1 || st.Checkpoint != 0 || st.Matched != 1 {
+						t.Fatalf("replay must finish before the timer flush: %+v", st)
 					}
 					time.Sleep(time.Nanosecond)
 					synctest.Wait()
 				}
+				if st := v.Stats(); st.Unflushed != 0 || st.Applied != 1 {
+					t.Fatal(st)
+				}
+				// If the reply already triggered a commit, progress alone
+				// will be persisted at the next timer.
+				time.Sleep(cfg.FlushInterval)
+				synctest.Wait()
 				if st := v.Stats(); st.Unflushed != 0 || st.Checkpoint != 1 || st.Matched != 1 || st.Gap {
 					t.Fatalf("flush did not release a complete pair: %+v", st)
 				}
@@ -100,7 +107,9 @@ func TestBlockedJournalPreservesOrder(t *testing.T) {
 		<-done
 		t.Fatal("capture blocked on a disk transaction")
 	}
-	if st := v.Stats(); st.Gap || st.Unflushed != int64(2*len(want)) || st.Checkpoint != 0 || st.Matched != 0 {
+	// All replies, including the last, can reach the target while a
+	// separate transaction deliberately holds the only bbolt writer lock.
+	if st := await(t, v, func(s Stats) bool { return s.Gap || s.Applied == uint64(len(want)) }); st.Gap || st.Unflushed != int64(2*len(want)) || st.Checkpoint != 0 || st.Matched != int64(len(want)) || !slices.Equal(calls, want) {
 		t.Fatalf("incorrect buffered state: %+v", st)
 	}
 	if err := tx.Rollback(); err != nil {

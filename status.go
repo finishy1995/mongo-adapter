@@ -25,6 +25,7 @@ type statusAPI struct {
 	started             time.Time
 	metrics             *plugins.Metrics
 	stats               func() mirror.Stats
+	findings            func() []mirror.Finding
 	capacity            int
 	maxBytes            int64
 	primaryOK, targetOK atomic.Bool
@@ -54,7 +55,7 @@ type status struct {
 }
 
 func (a *statusAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path != "/health" && r.URL.Path != "/status" {
+	if r.URL.Path != "/health" && r.URL.Path != "/status" && !(r.URL.Path == "/compatibility" && a.findings != nil) {
 		http.NotFound(w, r)
 		return
 	}
@@ -80,6 +81,10 @@ func (a *statusAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
+	if r.URL.Path == "/compatibility" {
+		_ = json.NewEncoder(w).Encode(a.findings())
+		return
+	}
 	if r.URL.Path == "/health" {
 		if !s.Healthy {
 			w.WriteHeader(http.StatusServiceUnavailable)
@@ -126,6 +131,7 @@ func startHTTP(parent context.Context, cfg config, v *mirror.Verifier, rs *netwo
 	var primary *mongo.Client
 	if v != nil {
 		a.stats = v.Stats
+		a.findings = v.Findings
 	}
 	if rs != nil {
 		primaryPing = rs.Ping

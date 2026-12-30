@@ -38,12 +38,21 @@ func Connect(uri string, cfg Config) (*Verifier, error) {
 		}
 	}}
 	opts := options.Client().ApplyURI(uri).SetRetryReads(false).SetRetryWrites(false).SetMonitor(monitor)
+	opts.SetServerMonitor(&event.ServerMonitor{ServerDescriptionChanged: func(e *event.ServerDescriptionChangedEvent) {
+		// Keep the highest generation observed during a rolling target upgrade.
+		for old := v.checker.targetWire.Load(); old < e.NewDescription.MaxWireVersion; old = v.checker.targetWire.Load() {
+			if v.checker.targetWire.CompareAndSwap(old, e.NewDescription.MaxWireVersion) {
+				break
+			}
+		}
+	}})
 	client, err := mongo.Connect(opts)
 	if err != nil {
 		v.closeLog()
 		return nil, errors.New("cannot initialize mirror client, check -mirror-uri")
 	}
 	v.ping = func(ctx context.Context) error { return client.Ping(ctx, nil) }
+	v.reads.client = client
 	v.start(executor(client), client.Disconnect)
 	return v, nil
 }

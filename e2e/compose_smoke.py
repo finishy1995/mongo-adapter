@@ -110,8 +110,13 @@ class ComposeSmoke(unittest.TestCase):
                 self.assertGreater(traffic[op], 0)
             self.assertEqual(m["pending"], 0)
             self.assertEqual(m["seq"], m["checkpoint"])
-            self.assertEqual(m["checkpoint"], checkpoint + traffic["requests"])
-            self.assertEqual(m["matched"], traffic["requests"])
+            writes = sum(traffic[op] for op in ("insert", "update", "delete"))
+            self.assertEqual(m["reads"]["legacy"], traffic["find"])
+            self.assertEqual(m["reads"]["target"], 0)
+            self.assertEqual(m["checkpoint"], checkpoint + writes)
+            self.assertEqual(m["matched"], writes)
+            self.assertEqual(m["sync_lag_ms"], 0)
+            self.assertEqual(m["sync_threshold_ms"], 1000)
             self.assertFalse(m["gap"])
             checkpoint = m["checkpoint"]
             print(self.compose("run", "--rm", "--no-deps", "--entrypoint", "python",

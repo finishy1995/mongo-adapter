@@ -1,10 +1,10 @@
 # mongo-adapter
 
-A Go proxy for MongoDB command traffic. The default mode translates commands through the MongoDB Go driver. Optional [mirror mode](#mirror-mode) relays traffic to a single server or the [current primary of a legacy replica set](#legacy-replica-set-source) and checks a copy against an independent MongoDB deployment.
+A Go proxy for MongoDB command traffic. The default mode translates commands through the MongoDB Go driver. Optional [mirror mode](#mirror-mode) relays writes to a single server or the [current primary of a legacy replica set](#legacy-replica-set-source) and replays them in order to a separate target. [Read splitting](#read-splitting) is optional. An [asynchronous checker](#compatibility-findings) records potential version differences.
 
 ## Docker Compose soak test
 
-[Compose](compose.yaml) starts two PyMongo 3.7.2 clients, the adapter and a standalone MongoDB 4.0 primary. Both clients connect only to the adapter. The adapter replays the traffic against the external MongoDB 8.0 target in your mounted configuration. **This writes and deletes real data on the target.** Use a dedicated, disposable Atlas cluster with an empty `mongo_adapter_soak` database, no other writers and an account limited to that database. Allow the adapter's outbound address and ensure the container can resolve SRV records and reach Atlas over TLS.
+[Compose](compose.yaml) starts two PyMongo 3.7.2 clients, the adapter and a standalone MongoDB 4.0 primary. Both clients connect only to the adapter. The adapter replays acknowledged writes against the external MongoDB 8.0 target in your mounted configuration. **This writes and deletes real data on the target.** Use a dedicated, disposable Atlas cluster with an empty `mongo_adapter_soak` database, no other writers and an account limited to that database. Allow the adapter's outbound address and ensure the container can resolve SRV records and reach Atlas over TLS. Keep the default `100:0` split for this particular workload. Its assertions require immediate read-after-write visibility.
 
 From a fresh checkout, create a private local configuration once.
 
@@ -54,10 +54,24 @@ For a disposable local test, `python3 e2e/compose_smoke.py` supplies its own tem
 | --- | --- |
 | `GET /health` | HTTP 200 once the listener has started and the configured databases pass their latest ping. HTTP 503 during startup, a failed ping, a mirror gap or shutdown. Check `primary_ok`, `target_ok` (mirror mode) and `gap`. |
 | `GET /status` | HTTP 200 even when unhealthy. Includes health, `uptime_seconds`, `traffic` and, in mirror mode, `mirror`. |
+| `GET /compatibility` | Mirror mode only. In-memory risk findings, ordered by descending hit count. Includes database and collection names. |
 
-Probes run in the background every five seconds with a three-second timeout. A ping does not establish write permissions or data agreement. `traffic.tps`, `avg_ms` and `max_ms` describe the last complete second. Request, success, failure and successful CRUD counts accumulate for the process lifetime. Mirror mode observes captured primary commands while capture is active. HTTP snapshots work independently of log plugins.
+Probes run in the background every five seconds with a three-second timeout. A ping does not establish write permissions or data agreement. `traffic.tps`, `avg_ms` and `max_ms` describe the last complete second. Request, success, failure and successful CRUD counts accumulate for the process lifetime. Mirror mode observes routed reads and captured writes. HTTP snapshots work independently of log plugins.
 
-Watch `mirror.seq` (last admitted operation), `checkpoint` (last durably retired operation), `pending` (outstanding operations including those awaiting a primary reply) and `unflushed` (request and reply records awaiting journal commit). A single operation can contribute two records. After a crash, `seq` can fall back to the last committed sequence. Also check `bytes`, `lag_ms` (last replay lag), `matched`, `different`, `failed`, `gap` and `stop`. Outcome counters start over on each process start. The primary relay can still serve traffic after mirror verification stops.
+Check these fields under `mirror` in `/status`. All times below are milliseconds.
+
+| Field | Meaning |
+| --- | --- |
+| `seq`, `applied`, `checkpoint` | Last operation admitted, completed in memory and durably retired, respectively. Skipped operations also advance progress. |
+| `pending`, `bytes`, `unflushed` | Operations held until checkpoint, retained byte budget and journal records awaiting commit. A request and its reply contribute two records. Progress alone can be dirty when `unflushed=0`. |
+| `sync_lag_ms` | Age of the oldest acknowledged write still awaiting verified target replay. Zero when caught up. Increases even while the target is stuck. |
+| `last_sync_ms`, `max_sync_ms` | Most recent and longest completed write since startup from receipt of the legacy acknowledgement through the successful target response and verification. Includes queueing, transport and retries. Excludes storage checkpoint time. |
+| `sync_threshold_ms`, `sync_warning`, `slow_writes` | The goal is 1,000 ms. A nonempty warning identifies an outstanding or last completed write over the goal. The count of completed writes over the goal accumulates until restart. The warning alone does not fail health or alter routing. |
+| `lag_ms` | Historical recheck delay estimate before replay, including the optional `-mirror-lag` floor. Use the two sync metrics above for write latency. |
+| `reads` | Configured `target_percent`, `compare` mode, initial `legacy` and `target` reads, `target_while_pending`, stopped-window `fallback` and target `errors`. |
+| `compatibility` | Background checker counts. See [compatibility findings](#compatibility-findings). |
+
+After a crash, `seq` can fall back to the last committed sequence. Check `gap` and `stop` even when lag is zero. A stopped target can no longer converge. The primary relay remains available.
 
 ## Run in translation mode
 
@@ -94,7 +108,7 @@ For most commands the adapter preserves ordered BSON directly, removes client se
 
 ## Mirror mode
 
-Use a trusted, private listener and an **isolated, disposable target**. Prepare the target with matching data, indexes, collation and validators. Initial copies and catch-up synchronization belong to external tools such as MongoShake. Verify the tool's version and topology support separately. Stop the external writer at handover and keep all relevant writers on this route. The target must have no production consumers, triggers or downstream side effects. Use a separate target identity with only the permissions needed for the selected data. Never point both URIs at the same deployment, even through aliases.
+Use a trusted, private listener and an **isolated, disposable target**. Prepare the target with matching data, indexes, collation and validators. Initial copies and catch-up synchronization belong to external tools such as MongoShake. Verify the tool's version and topology support separately. Stop the external writer at handover and keep all relevant writers on this route. Keep other applications, triggers and downstream side effects off the target. Use a separate target identity with only the permissions needed for the selected data. Never point both URIs at the same deployment, even through aliases.
 
 ```sh
 go build -o mongo-adapter .
@@ -104,13 +118,15 @@ go build -o mongo-adapter .
   -mirror-oplog=/var/lib/mongo-adapter/window-01
 ```
 
-Each client gets a dedicated plain TCP connection. Clients authenticate directly on this socket. Omit credentials, database names and TLS options from the source URI. Only source replies reach clients. The relay preserves request IDs, `responseTo`, ordered command BSON and server errors. The shadow uses Go Driver v2.11.0 and its own sessions.
+Each client gets a dedicated plain TCP connection to the legacy primary. Clients authenticate directly on this socket. Omit credentials, database names and TLS options from the source URI. Legacy traffic retains its original wire frames except for discovery rewriting and mixed cursor cleanup. The target uses Go Driver v2.11.0, its own identity and sessions. Target replies preserve the request's `responseTo` and omit target clocks.
 
 For a fixed address, use one source host and port, optionally followed by `/?directConnection=true`. Connect the application to `mongodb://127.0.0.1:37017/?directConnection=true&retryWrites=false`. This mode leaves all handshakes unchanged and ignores `-expose`. Use the replica set configuration below to follow elections.
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `-mirror-uri` | Off | Enable replay to a separate target |
+| `-mirror-uri` | Off | Enable ordered write replay to a separate target |
+| `-read-split` | `100:0` | Legacy and target percentages, two integers totaling 100 |
+| `-mirror-compare-reads` | false | Opt into the historical read comparison workflow. Requires `100:0`. |
 | `-relay-idle-wake` | 0s | Optional local event loop wake interval for idle clients, off by default |
 | `-mirror-oplog` | `.mongo-adapter` | Private, durable directory for a single source, target and verification window |
 | `-mirror-queue` | 4096 | Maximum outstanding operations across sockets, including requests awaiting primary replies |
@@ -121,6 +137,39 @@ For a fixed address, use one source host and port, optionally followed by `/?dir
 | `-mirror-lag` | 0s | Minimum estimated lag for the second read |
 | `-mirror-timeout` | 10s | Per-attempt SDK timeout |
 | `-mirror-retries` | 2 | Extra attempts for read failures and writes known to have failed before dispatch |
+
+### Read splitting
+
+Set `-read-split=30:70` on the CLI or `read-split: '30:70'` in YAML. A quoted space-separated pair such as `'30 70'` also works. Restart with the same journal to change the split. Only mirror mode can split reads.
+
+| Legacy / Target | Behavior for eligible reads |
+| --- | --- |
+| `100:0` | Default. All reads go to legacy. No read replay. |
+| `50:50` | Half go to each server. |
+| `30:70` | Three of every ten go to legacy, seven to target. |
+| `0:100` | All go to target. Handshakes, authentication and writes stay on legacy. |
+
+**Access control.** Enabling target reads makes the permissions of the shared `-mirror-uri` account available to every client with network access to the listener. Source-side authentication and per-user permissions do not protect target reads. Use only on a private, trusted, single-tenant listener with a narrowly scoped target account. Leave target reads off for clients with different privileges.
+
+Weighted round robin applies across connections to initial `find`, `count`, `distinct` and supported finite read-only `aggregate` requests. Each gets one destination and one reply. Target reads use the driver pool independently of ordered write replay. The relay serializes commands per socket in split mode. It still needs legacy connectivity at `0:100`. A slow read on one socket can proceed concurrently with reads on other sockets, subject to pool capacity.
+
+**Eventual consistency.** Target reads keep their share during replay lag, even immediately after a write. A stale result is possible. A target error is returned to the client without sending the query again. When replay has stopped with `gap=true`, new reads go to legacy. Reserved databases, system collections, transactions, causal or snapshot reads, streaming requests and unsupported pipelines stay on legacy. Keep compression disabled.
+
+Cursor operations stay with the originating deployment, including across pooled client sockets. The adapter maps target cursors to random IDs, checks the namespace and session, and splits mixed `killCursors` lists. It retains up to 256 live target cursors and expires idle entries after five minutes. These client cursors do not survive restart. Continuations do not consume split slots.
+
+### Compatibility findings
+
+The [built-in rules](mirror/rules.go) run on a separate queue for supported application reads and write selectors, including reads routed to either side. Findings are advisory. The checker issues no database commands, changes no queries and never stops replay. It uses the legacy handshake and target driver monitor to identify [wire version boundaries](https://github.com/mongodb/specifications/blob/master/source/wireversion-featurelist/wireversion-featurelist.md). When either version is unknown it checks all rules conservatively. A hit identifies a potential semantic difference. Confirm it against your data.
+
+| Change | Rule IDs | Review |
+| --- | --- | --- |
+| [4.4 projection restrictions](https://www.mongodb.com/docs/manual/reference/limits/#projection-restrictions) | `projection_path_collision`, `projection_field_restrictions` | Parent/child projections, field names and positional projection operators |
+| [6.1 regex engine](https://www.mongodb.com/docs/manual/reference/operator/query/regex/#pcre-versus-javascript) | `regex_engine_pcre2` | Query regular expressions that merit testing with PCRE2 |
+| [8.0 null matching](https://www.mongodb.com/docs/manual/release-notes/8.0-compatibility/) | `null_matches_undefined`, `lookup_null_undefined` | Null equality, `$eq`, `$in` and field-based `$lookup` joins where BSON undefined could matter |
+
+For example, inspect `curl -s http://127.0.0.1:8080/compatibility`. The cache groups by rule, command, database and collection. Each entry has `changed_in`, `count`, `first_seen` and `last_seen`. Request bodies, literal values and credentials are excluded from findings. The checker merges hits in memory, then writes changed groups in a dedicated bbolt bucket in `oplog.db` every second, at 128 new hits or on shutdown. Restarting with the same file restores counts and timestamps. A crash can lose unflushed hits.
+
+The queue holds at most 1,024 jobs and 8 MiB of frames. The cache holds 4,096 groups. `mirror.compatibility.hits` and `findings` reflect the restored totals. `scanned`, `skipped`, `dropped`, `unflushed` and `flush_errors` are process-local. Overload drops checks or new groups and increments `dropped`. Extend the rule table with the documented version boundary, predicate, source link and positive and negative tests. No MongoDB change stream or server oplog access is required.
 
 ### Legacy replica set source
 
@@ -144,21 +193,21 @@ The [loopback suite](network/replica_test.go) exercises Go Driver v1.17.4 with t
 
 ### Admission order and restart
 
-1. One gnet event loop handles both directions across sockets. On a ready connection the relay writes the complete frame to the destination first, then copies it into bounded memory before reusing the input. Requests and replies never wait for disk or target I/O. The loop assigns a monotonic 64-bit `seq` in complete request arrival order. Replies are matched by socket and `responseTo`.
+1. One gnet loop handles both directions across sockets. On a ready legacy connection it forwards the frame before capturing it in memory. The loop assigns a monotonic 64-bit `seq` to replayable operations and matches replies by socket and `responseTo`. Ordinary reads bypass the journal unless explicitly comparing results.
 2. Acknowledged CRUD writes across sockets reach the primary one at a time. Only the preceding write's matching primary acknowledgement releases the next one during normal operation. Reads can overlap writes. When dialing or waiting for a preceding write, the relay queues the frame in socket order and shares its owned copy with the journal.
-3. A background writer commits to bbolt when **any** flush threshold is reached. The timer starts with the first record and later arrivals never extend it. The default batch holds up to 64 records (32 complete request/reply pairs) or about 1 MiB for up to 10 ms. A frame stays whole even if it crosses the byte threshold. Reply metadata adds nine bytes. All three settings must be positive. Collection time excludes disk wait and commit time.
-4. The writer caps the batch thresholds at twice `-mirror-queue` and at `-mirror-bytes`. The overall operation and frame budgets also cover the backlog waiting for replay. Exceeding those budgets stops verification while primary traffic continues. The byte budget limits logical data, so the database file can be larger.
-5. A single target worker processes only the lowest unfinished `seq` after journal commit. Later replies cannot overtake a missing acknowledgement. Each checkpoint atomically saves partial cursor data, retires the completed frames and advances `checkpoint`.
+3. A single target worker takes the next acknowledged operation from memory immediately. A missing earlier reply blocks later writes. The replay worker updates `applied` in memory. Live forwarding, replay dispatch, retries and completion do not wait for disk. Only recovery of older entries reads them from the journal.
+4. A background writer commits journal frames, completed progress and partial comparison cursor state to bbolt. The first pending change starts the timer. Flush defaults are 10 ms, 64 records or roughly 1 MiB, whichever comes first. A frame remains whole. Later requests never extend the timer. Completion after the corresponding frames have flushed can generate a progress-only batch. `checkpoint` advances only after successful commit.
+5. The writer caps the batch thresholds at twice `-mirror-queue` and at `-mirror-bytes`. Budgets cover replay and outstanding durability work. Sustained storage or target stalls can exhaust those budgets and stop the mirror while legacy traffic continues.
 
 On **graceful shutdown** the writer flushes the final partial batch. Restart with the **same mounted directory**, source configuration and target URI. Pending acknowledged operations and cursor state resume in order. Completed writes stay retired. A read without a primary reply is abandoned. Unanswered writes, potentially mutating aggregates without a reply and interrupted target writes stop replay to avoid repeating mutations such as `$inc`.
 
-**A client acknowledgement can precede journal durability.** A crash can lose buffered requests or replies. The adapter records a marker before accepting traffic and clears it only after a clean drain. An unclean restart stops replay with `gap=true` and `stop=unclean_shutdown` unless a more specific reason is known. Even an apparently empty log cannot rule out a missing operation. Primary traffic continues. [Realign the target and open a new verification window](#when-the-target-stops) before resuming replay.
+**Both client acknowledgement and target execution can precede journal durability.** Before accepting traffic or replaying anything, the adapter synchronously records a crash marker and reserves the entire remaining sequence range for dispatch. The reservation remains in force through retries and every batch. Only a clean shutdown with the final checkpoint verified on disk can release it. A crash can lose buffered operations or progress. On an unclean restart, replay stops with `gap=true` and `stop=unclean_shutdown` unless a more specific reason is known. Even an empty log cannot exclude an already executed mutation. [Realign the target and open a new verification window](#when-the-target-stops) before resuming replay.
 
 The open-source process is replaceable. Its durable state lives in one exclusively owned volume. Provision the directory before use and verify the mount on every start. An empty directory starts a new sequence at 1. The default relative path depends on the working directory. The private `oplog.db` file contains **unencrypted business requests, responses and cursor data**. Protect the directory even after records are retired. Authentication exchanges are excluded and the deployment identity is stored as a digest. A different target URI, including changed credentials, fails the identity check. A locked, unreadable or invalid log prevents startup. There is no memory-only fallback.
 
 ### Recheck and limited repair
 
-On a read mismatch, the worker waits **max(measured lag, configured lag) + 1 second** and repeats the same query once on the target against the saved primary result. Measured lag runs from receipt of the primary reply to the start of verification. Later target operations stay queued through the recheck, retries and repair. Transport retries use delays of 1, 2, 4 and then 8 seconds, capped at 8 seconds. Writes are eligible for transport retries only when the driver confirms they never started.
+When `-mirror-compare-reads` detects a read mismatch, the worker waits **max(measured lag, configured lag) + 1 second** and repeats the same query once on the target against the saved primary result. Measured lag runs from receipt of the primary reply to the start of verification. Later target operations stay queued through the recheck, retries and repair. Transport retries use delays of 1, 2, 4 and then 8 seconds, capped at 8 seconds. Writes are eligible for transport retries only when the driver confirms they never started.
 
 The worker logs the sequence, command, difference, target error code and any rule attempted. A repair changes only the target command. It must match the original primary result on the next comparison.
 
@@ -178,8 +227,8 @@ An unresolved discrepancy, failed correction, exhausted retry, uncertain mutatio
 
 ### Verification scope
 
-- Replay acknowledged `insert`, `update`, `delete`, `findAndModify`, `find`, `count`, `distinct` and selected finite read-only `aggregate` pipelines. Large document sequences are split for the SDK, preserving ordered stop behavior and original operation indexes. Compare write counts, modification counts, upsert IDs, returned values, error indexes and codes.
-- Join primary cursor batches across sockets before executing the full query on the target. The SDK manages target cursor IDs and batches independently. Compare BSON types, values, document field order and multiplicity. Compare result order for sorts containing `_id`. Skip unstable pages. A cursor interrupted by a relevant write, missing batch, kill, expiry or budget limit cannot count as a match. The worker retains up to 256 open scans, expires idle scans after five minutes and limits a collected result to 32 MiB including per-document overhead.
+- Replay acknowledged `insert`, `update`, `delete` and `findAndModify` writes. Optional read comparison adds `find`, `count`, `distinct` and selected finite read-only `aggregate` pipelines. Large document sequences are split for the SDK, preserving ordered stop behavior and original operation indexes. Compare write counts, modification counts, upsert IDs, returned values, error indexes and codes.
+- With read comparison enabled, join primary cursor batches across sockets before executing the full query on the target. The SDK manages target cursor IDs and batches independently. Compare BSON types, values, document field order and multiplicity. Compare result order for sorts containing `_id`. Skip unstable pages. A cursor interrupted by a relevant write, missing batch, kill, expiry or budget limit cannot count as a match. The worker retains up to 256 open scans, expires idle scans after five minutes and limits a collected result to 32 MiB including per-document overhead.
 - Forward other traffic unchanged to the primary. Control commands, source rejections and unsupported reads can be skipped. Unobservable frames, compressed traffic, unacknowledged mutations, recognized DDL, transaction or retryable-write mutations and write pipelines such as `$out` or `$merge` can stop replay. Disable compression and retryable writes throughout the verification window.
 - Every five seconds while active, `[MIRROR]` reports `seq`, `checkpoint`, `pending`, `unflushed`, retained bytes and the last verification lag. `matched` means first-pass agreement, `recovered` means agreement on recheck and `repaired` means a correction verified against the primary reply. The original mismatch remains counted in `different` or `suspect`. `drift` flags persistent differences on observed full-document point reads. Check `gap`, `stop`, `skipped`, `dropped`, `failed` and `uncertain` separately. Outcome counters restart with the process.
 - The adapter oplog covers captured traffic only. There is no MongoDB oplog tailing, full-database consistency scan, automatic data replacement, atomic cross-cluster commit or promotion of the shadow. Concurrent reads can observe different snapshots. A match does not prove an application driver can connect directly to 8.0.
@@ -192,7 +241,9 @@ go test -tags=e2e -race -count=1 -timeout=10m -v -run '^TestMirror(Matrix|Restar
 
 ### Relay performance
 
-The [latency test](network/relay_latency_test.go) alternates direct and relayed requests to the same simulated two-member legacy replica set over loopback TCP. It measures a client write through receipt of the complete reply on warmed connections, with only one client command outstanding. Each sample subtracts the direct round trip from the relayed round trip. The target uses the driver mock through a separate loopback adapter. The journal uses a real temporary bbolt file. Each `insert` contains seven small documents.
+The [sync test](network/sync_latency_test.go) sends 40 acknowledged inserts over one second to private loopback mocks using a real temporary journal. Run `go test -tags=e2e -run '^TestSyncLatency$' -count=3 -v ./network`. It checks write order and reports the last and maximum completed sync times and number of writes over one second. The result depends on network, target capacity and workload. A one-second alert threshold cannot guarantee live replication speed.
+
+The historical [latency test](network/relay_latency_test.go) with read comparison enabled alternates direct and relayed requests to the same simulated two-member legacy replica set over loopback TCP. It measures a client write through receipt of the complete reply on warmed connections, with only one client command outstanding. Each sample subtracts the direct round trip from the relayed round trip. The target uses the driver mock through a separate loopback adapter. The journal uses a real temporary bbolt file. Each `insert` contains seven small documents.
 
 In isolated mode the test waits for all replay checkpoints between samples, outside the timed interval. Continuous mode sends the next pair immediately and checks replay after each group. The following numbers are medians of three runs of 40 pairs per row on macOS amd64 with Go 1.27.4. All 960 relayed CRUD commands matched. A single isolated run on the synchronous version at `33255d6` measured added P50 of 86.25 ms for `count` and 86.64 ms for `insert`.
 

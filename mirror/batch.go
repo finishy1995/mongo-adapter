@@ -19,7 +19,7 @@ func (v *Verifier) writeBatch(ctx context.Context, cmd protocol.MirrorCommand) (
 	var writeErrors, upserts bson.A
 	for _, part := range parts {
 		cmd.BSON = part.BSON
-		result, uncertain, failed := v.attemptPart(ctx, cmd, part.Offset != 0)
+		result, uncertain, failed := v.attemptPart(ctx, cmd)
 		if failed {
 			return nil, uncertain || part.Offset != 0, true
 		}

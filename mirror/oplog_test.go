@@ -55,13 +55,13 @@ func TestCrashWithBufferedWriteStopsReplay(t *testing.T) {
 	cfg.FlushInterval = time.Hour
 	if os.Getenv("MONGO_ADAPTER_CHILD_OPLOG") == "1" && filepath.Base(os.Args[0]) == "oplog-crash-child" {
 		cfg.OplogDir = "."
-		v := testVerifier(t, cfg, nil)
+		v := testVerifier(t, cfg, func(context.Context, protocol.MirrorCommand) (bson.Raw, bool, error) { return count(1), true, nil })
 		s := v.NewStream(nil)
 		// The primary and client have received their frames. Simulate a crash
 		// before the timer or either fullness threshold can commit the batch.
 		s.Request(msg(7, command("insert"), false), nil)
 		s.Response(msg(7, count(1), true), nil)
-		if st := v.Stats(); st.Sequence != 1 || st.Unflushed != 2 {
+		if st := await(t, v, func(st Stats) bool { return st.Applied == 1 }); st.Sequence != 1 || st.Unflushed != 2 || st.Checkpoint != 0 {
 			t.Fatal(st)
 		}
 		os.Exit(23)
@@ -107,7 +107,7 @@ func TestDrainAndRecoverAfterShutdown(t *testing.T) {
 		s.Request(msg(int32(i+1), command(name), false), nil)
 		s.Response(msg(int32(i+1), count(1), true), nil)
 	}
-	await(t, v, func(st Stats) bool { return st.Checkpoint == 1 })
+	await(t, v, func(st Stats) bool { return st.Applied == 1 && st.Unflushed == 0 })
 	s.Request(msg(5, command("insert"), false), nil)
 	s.Response(msg(5, count(1), true), nil)
 	if st := v.Stats(); st.Unflushed != 2 {
