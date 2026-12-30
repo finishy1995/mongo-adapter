@@ -16,9 +16,25 @@ type Metrics struct {
 	status, tps bool
 	mu          sync.Mutex
 	current     window
+	last        window
+	completed   Traffic
 }
 
-// Keep only the current interval. No request bodies or collection names are retained.
+// Traffic keeps lifetime counters and latency/rate for the last complete second.
+type Traffic struct {
+	Requests int64   `json:"requests"`
+	Success  int64   `json:"success"`
+	Failed   int64   `json:"failed"`
+	Find     int64   `json:"find"`
+	Insert   int64   `json:"insert"`
+	Update   int64   `json:"update"`
+	Delete   int64   `json:"delete"`
+	TPS      int64   `json:"tps"`
+	AvgMS    float64 `json:"avg_ms"`
+	MaxMS    float64 `json:"max_ms"`
+}
+
+// No request bodies or collection names are retained.
 type window struct {
 	count, success               int64
 	total, min, max              time.Duration
@@ -47,20 +63,14 @@ func (m *Metrics) Observe(event protocol.RequestEvent) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	w := &m.current
-	if m.status {
-		w.count++
-		if event.Success {
-			w.success++
-		}
-		w.total += event.Duration
-		if w.count == 1 || event.Duration < w.min {
-			w.min = event.Duration
-		}
-		if event.Duration > w.max {
-			w.max = event.Duration
-		}
+	w.count++
+	w.total += event.Duration
+	if w.count == 1 || event.Duration < w.min {
+		w.min = event.Duration
 	}
-	if m.tps && event.Success {
+	w.max = max(w.max, event.Duration)
+	if event.Success {
+		w.success++
 		switch event.Command {
 		case "find":
 			w.find++
@@ -74,11 +84,45 @@ func (m *Metrics) Observe(event protocol.RequestEvent) {
 	}
 }
 
+func (t *Traffic) add(w window) {
+	t.Requests += w.count
+	t.Success += w.success
+	t.Failed += w.count - w.success
+	t.Find += w.find
+	t.Insert += w.insert
+	t.Update += w.update
+	t.Delete += w.delete
+}
+
+// Snapshot does not reset the logging window. The zero-value Metrics collects
+// traffic for HTTP without enabling either log stream.
+func (m *Metrics) Snapshot() Traffic {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	t := m.completed
+	t.add(m.current)
+	w := m.last
+	t.TPS = w.find + w.insert + w.update + w.delete
+	if w.count > 0 {
+		t.AvgMS = float64(w.total) / float64(w.count) / float64(time.Millisecond)
+		t.MaxMS = float64(w.max) / float64(time.Millisecond)
+	}
+	return t
+}
+
 func (m *Metrics) takeWindow() window {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	w := m.current
+	m.last = w
+	m.completed.add(w)
 	m.current = window{}
+	if !m.status {
+		w.count = 0
+	}
+	if !m.tps {
+		w.find, w.insert, w.update, w.delete = 0, 0, 0, 0
+	}
 	return w
 }
 

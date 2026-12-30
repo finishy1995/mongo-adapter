@@ -5,3 +5,6 @@
 /coverage.out
 
 /.mongo-adapter/
+/deploy/local/
+/.env
+__pycache__/

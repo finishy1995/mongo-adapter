@@ -35,6 +35,7 @@ type stop struct {
 type Verifier struct {
 	cfg                                Config
 	execute                            executeFunc
+	ping                               func(context.Context) error
 	disconnect                         func(context.Context) error
 	log                                *oplog
 	records                            chan record
@@ -177,13 +178,26 @@ func (v *Verifier) Close() {
 }
 
 type Stats struct {
-	Pending, Bytes                                                        int64
-	Lag                                                                   time.Duration
-	Sequence, Checkpoint                                                  uint64
-	Matched, Recovered, Different, Suspect, Drift, Repaired               int64
-	Skipped, Dropped, Failed, Uncertain, Retries, Rechecks, CircuitBreaks int64
-	Gap                                                                   bool
-	StopReason                                                            string
+	Pending       int64         `json:"pending"`
+	Bytes         int64         `json:"bytes"`
+	Lag           time.Duration `json:"-"`
+	Sequence      uint64        `json:"seq"`
+	Checkpoint    uint64        `json:"checkpoint"`
+	Matched       int64         `json:"matched"`
+	Recovered     int64         `json:"recovered"`
+	Different     int64         `json:"different"`
+	Suspect       int64         `json:"suspect"`
+	Drift         int64         `json:"drift"`
+	Repaired      int64         `json:"repaired"`
+	Skipped       int64         `json:"skipped"`
+	Dropped       int64         `json:"dropped"`
+	Failed        int64         `json:"failed"`
+	Uncertain     int64         `json:"uncertain"`
+	Retries       int64         `json:"retries"`
+	Rechecks      int64         `json:"rechecks"`
+	CircuitBreaks int64         `json:"circuit_breaks"`
+	Gap           bool          `json:"gap"`
+	StopReason    string        `json:"stop"`
 }
 
 func (v *Verifier) Stats() Stats {

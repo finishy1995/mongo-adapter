@@ -2,6 +2,63 @@
 
 A Go proxy for MongoDB command traffic. The default mode translates commands through the MongoDB Go driver. Optional [mirror mode](#mirror-mode) forwards the original wire traffic to a primary and checks a copy against an independent MongoDB deployment.
 
+## Docker Compose soak test
+
+[Compose](compose.yaml) starts two PyMongo 3.7.2 clients, the adapter and a standalone MongoDB 4.0 primary. Both clients connect only to the adapter. The adapter replays the traffic against the external MongoDB 8.0 target in your mounted configuration. **This writes and deletes real data on the target.** Use a dedicated, disposable Atlas cluster with an empty `mongo_adapter_soak` database, no other writers and an account limited to that database. Allow the adapter's outbound address and ensure the container can resolve SRV records and reach Atlas over TLS.
+
+From a fresh checkout, create a private local configuration once.
+
+```sh
+mkdir -p -m 700 deploy/local
+test -e deploy/local/adapter.yaml || install -m 644 deploy/adapter.example.yaml deploy/local/adapter.yaml
+```
+
+Edit only `mirror-uri` in `deploy/local/adapter.yaml` for a first run. Paste the Atlas SRV URI inside single quotes, with special characters in the credentials percent-encoded. The URI's default database does not redirect the workload. The commands select `mongo_adapter_soak.orders`.
+
+```yaml
+mirror-uri: 'mongodb+srv://USER:PASSWORD@CLUSTER.mongodb.net/?retryWrites=true&w=majority'
+```
+
+The parent directory keeps the file private on the host. Compose mounts just the file read-only for the non-root adapter. Git and the Docker build context exclude `deploy/local/`. The image includes TLS root certificates. Neither MongoDB port is published. Only the adapter has outbound network access.
+
+```sh
+docker compose up -d --build --wait
+curl -sS http://127.0.0.1:8080/health
+curl -sS http://127.0.0.1:8080/status | python3 -m json.tool
+docker compose logs --tail=20 -f client1 client2 adapter
+```
+
+| Compose setting | Default | Purpose |
+| --- | --- | --- |
+| `ADAPTER_CONFIG` | `./deploy/local/adapter.yaml` | Read-only file on the host |
+| `ADAPTER_HTTP_PORT` | `8080` | Loopback port for health and status |
+| `CLIENT_TPS` | `50` | Target CRUD commands per second **per client** |
+
+For example, `CLIENT_TPS=20 docker compose up -d --wait` sets a combined target of 40. Use a local `.env` for persistent overrides. The clients run until stopped. Each checks the relayed 4.0 version and logs its achieved rate, operation mix and cumulative errors every ten seconds. At a sustained 100 TPS the two clients issue 8.64 million CRUD commands per day. Plan for Atlas traffic, writes and local journal I/O.
+
+The [workload](deploy/client/workload.py) interleaves order placement, point reads, conditional payment or cancellation, sorted customer order lists, history checks, cleanup and checks for deleted orders. It uses acknowledged writes and disables retryable writes. Each client reuses 32 distinct IDs and retires unfinished orders from its own slots on restart. There are at most 64 live workload orders per database. Each container rotates five 20 MB log files.
+
+The single mirror worker may fall behind over a WAN. Every half second the clients check `/status`. They pause on unhealthy or missing status, a stopped mirror, at least 100 pending operations, or half of either queue budget. They resume at the configured pace once clear. Actual TPS can fall below the target. With a persistent `gap=true`, follow [the recovery procedure](#when-the-target-stops).
+
+To pause the workload, run `docker compose stop client1 client2`. Wait for `pending=0` and `seq=checkpoint` in `/status` before `docker compose down`. The MongoDB and adapter volumes survive normal shutdown. Use the same project name, volumes and URI on the next `docker compose up -d --wait`. Avoid `down -v` when resuming. Configuration is read at startup. To apply file changes, recreate the adapter after draining. The oplog binds the **entire** target URI including credentials to its verification window.
+
+For a disposable local test, `python3 e2e/compose_smoke.py` supplies its own temporary 8.0 container and configuration, checks both HTTP endpoints on a random loopback port, restarts the workload and compares the two databases. This stack was tested on Linux amd64 with MongoDB 4.0.28 and 8.0.38 standalones. A separate isolated test used SRV and TXT records, required TLS with a temporary trusted CA and authenticated with SCRAM-SHA-256. No live Atlas cluster or multi-day run was tested.
+
+## Configuration and HTTP monitoring
+
+`-config=PATH` reads one YAML mapping. Use the CLI flag names without the leading dash and scalar values as in [the example](deploy/adapter.example.yaml). Explicit flags override file settings in either order. To run the image independently, build it with `docker build -t mongo-adapter .`, mount the file at `/etc/mongo-adapter.yaml` and pass `-config=/etc/mongo-adapter.yaml`. Mount durable storage at `/var/lib/mongo-adapter` for mirror mode.
+
+`-http-listen=127.0.0.1:8080` enables a separate, unauthenticated HTTP listener in either mode. It defaults to off outside Compose. Keep it private. Responses contain no URIs, credentials or request bodies.
+
+| Endpoint | Result |
+| --- | --- |
+| `GET /health` | HTTP 200 once the listener has started and the configured databases pass their latest ping. HTTP 503 during startup, a failed ping, a mirror gap or shutdown. Check `primary_ok`, `target_ok` (mirror mode) and `gap`. |
+| `GET /status` | HTTP 200 even when unhealthy. Includes health, `uptime_seconds`, `traffic` and, in mirror mode, `mirror`. |
+
+Probes run in the background every five seconds with a three-second timeout. A ping does not establish write permissions or data agreement. `traffic.tps`, `avg_ms` and `max_ms` describe the last complete second. Request, success, failure and successful CRUD counts accumulate for the process lifetime. Mirror mode observes captured primary commands while capture is active. HTTP snapshots work independently of log plugins.
+
+Watch `mirror.seq`, `checkpoint`, `pending`, `bytes`, `lag_ms` (last replay lag), `matched`, `different`, `failed`, `gap` and `stop`. The sequence and checkpoint survive restarts. Outcome counters start over on each process start. The primary relay can still serve traffic after mirror verification stops.
+
 ## Run in translation mode
 
 With Go 1.25+ and a MongoDB server on port 27017, run the adapter on a different port.
@@ -16,6 +73,8 @@ Connect clients to `mongodb://127.0.0.1:37017/?directConnection=true`. Keep the 
 
 | Flag | Default | Purpose |
 | --- | --- | --- |
+| `-config` | Off | Mounted YAML settings |
+| `-http-listen` | Off | [HTTP health and status](#configuration-and-http-monitoring) bind address |
 | `-uri` | Required | Upstream MongoDB URI |
 | `-listen` | `0.0.0.0:27017` | TCP bind address |
 | `-expose` | `127.0.0.1:27017` | Address clients receive during discovery |

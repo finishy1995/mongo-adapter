@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"io"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestConfig(t *testing.T) {
@@ -37,7 +39,7 @@ func TestConfigErrorsAndHelp(t *testing.T) {
 	if code := run([]string{"-h"}, &out); code != 0 {
 		t.Fatalf("help exited with %d", code)
 	}
-	for _, name := range []string{"-listen", "-uri", "-expose", "-plugins", "-loglevel"} {
+	for _, name := range []string{"-listen", "-uri", "-expose", "-plugins", "-loglevel", "-config", "-http-listen"} {
 		if !strings.Contains(out.String(), name) {
 			t.Errorf("help missing %s", name)
 		}
@@ -92,5 +94,56 @@ func TestMirrorFlags(t *testing.T) {
 	}
 	if host, err := primaryAddress("mongodb://source/?directConnection=true", "mongodb://shadow", "127.0.0.1:0"); err != nil || host != "source:27017" {
 		t.Fatalf("default port: %s %v", host, err)
+	}
+}
+
+func TestMountedConfig(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "adapter.yaml")
+	data := `uri: mongodb://mongodb40:27017
+mirror-uri: 'mongodb+srv://test:S%23ecret@cluster.invalid/?retryWrites=true&w=majority'
+http-listen: 127.0.0.1:8080
+plugins: status,tps
+mirror-queue: 38
+mirror-bytes: 123456
+mirror-lag: 200ms
+mirror-timeout: 3s
+mirror-retries: 0
+mirror-oplog: /var/lib/mongo-adapter
+`
+	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := parseConfig([]string{"-mirror-queue=24", "-config", path, "-mirror-timeout=6s"}, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.primary != "mongodb40:27017" || cfg.httpListen != "127.0.0.1:8080" || cfg.metrics == nil ||
+		cfg.mirror.Capacity != 24 || cfg.mirror.MaxBytes != 123456 || cfg.mirror.Lag != 200*time.Millisecond ||
+		cfg.mirror.Retries != 0 || cfg.mirror.Timeout != 6*time.Second || cfg.mirror.OplogDir != "/var/lib/mongo-adapter" ||
+		cfg.mirrorURI != "mongodb+srv://test:S%23ecret@cluster.invalid/?retryWrites=true&w=majority" {
+		t.Fatal("incorrect mounted settings or CLI precedence")
+	}
+	cfg, err = parseConfig([]string{"-config=" + path, "-mirror-uri=", "-plugins="}, io.Discard)
+	if err != nil || cfg.metrics != nil || cfg.mirrorURI != "" || cfg.primary != "" {
+		t.Fatal("explicit empty flag did not override the file")
+	}
+}
+
+func TestMountedConfigFailures(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "adapter.yaml")
+	if _, err := parseConfig([]string{"-config=" + path}, io.Discard); err == nil {
+		t.Fatal("missing file accepted")
+	}
+	for _, line := range []string{
+		"uri: secret", "config: secret", "unknown: secret", "mirror-queue: secret",
+		"mirror-uri: secret", "mirror-uri: [secret", "listen: {host: secret}", "---\nuri: secret",
+	} {
+		if err := os.WriteFile(path, []byte("uri: mongodb://source\n"+line+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := parseConfig([]string{"-config", path}, io.Discard)
+		if err == nil || strings.Contains(err.Error(), "secret") {
+			t.Errorf("accepted invalid config or exposed a value for %q: %v", line, err)
+		}
 	}
 }

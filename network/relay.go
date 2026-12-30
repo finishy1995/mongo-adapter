@@ -13,7 +13,6 @@ import (
 	"finishy1995/mongo-adapter/protocol"
 
 	"github.com/panjf2000/gnet/v2"
-	"github.com/panjf2000/gnet/v2/pkg/logging"
 )
 
 // Relay keeps each client's primary connection intact. Both sockets run on
@@ -36,8 +35,12 @@ type pair struct {
 }
 
 func (r *Relay) ListenAndServe(address string) error {
+	return r.ListenAndServeContext(context.Background(), address, nil)
+}
+
+func (r *Relay) ListenAndServeContext(ctx context.Context, address string, ready func()) error {
 	log.Infof("Starting raw primary relay on %s with asynchronous verification", address)
-	return gnet.Run(r, "tcp://"+address, gnet.WithLogLevel(logging.ErrorLevel), gnet.WithNumEventLoop(1))
+	return run(ctx, address, r, ready, gnet.WithNumEventLoop(1))
 }
 
 func (r *Relay) OnOpen(c gnet.Conn) ([]byte, gnet.Action) {

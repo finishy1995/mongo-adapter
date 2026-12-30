@@ -2,10 +2,18 @@ package protocol
 
 import (
 	"context"
+	"errors"
 
 	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/options"
 )
+
+func Ping(ctx context.Context) error {
+	if db == nil {
+		return errors.New("MongoDB client unavailable")
+	}
+	return db.Ping(ctx, nil)
+}
 
 var db *mongo.Client
 

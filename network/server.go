@@ -1,6 +1,7 @@
 package network
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -26,11 +27,44 @@ func NewServerAndMustStart(address string, server *protocol.Server) {
 }
 
 func ListenAndServe(address string, server *protocol.Server) error {
-	s := &Server{
-		address:        address,
-		protocolServer: server,
+	return ListenAndServeContext(context.Background(), address, server, nil)
+}
+
+func ListenAndServeContext(ctx context.Context, address string, server *protocol.Server, ready func()) error {
+	s := &Server{address: address, protocolServer: server}
+	return run(ctx, address, s, ready)
+}
+
+type lifecycle struct {
+	gnet.EventHandler
+	ctx   context.Context
+	ready func()
+	stop  func() bool
+}
+
+func (l *lifecycle) OnBoot(engine gnet.Engine) gnet.Action {
+	if action := l.EventHandler.OnBoot(engine); action != gnet.None {
+		return action
 	}
-	return gnet.Run(s, "tcp://"+address, gnet.WithLogLevel(logging.ErrorLevel))
+	l.stop = context.AfterFunc(l.ctx, func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = engine.Stop(ctx)
+	})
+	if l.ready != nil {
+		l.ready()
+	}
+	return gnet.None
+}
+
+func run(ctx context.Context, address string, handler gnet.EventHandler, ready func(), opts ...gnet.Option) error {
+	l := &lifecycle{EventHandler: handler, ctx: ctx, ready: ready}
+	defer func() {
+		if l.stop != nil {
+			l.stop()
+		}
+	}()
+	return gnet.Run(l, "tcp://"+address, append(opts, gnet.WithLogLevel(logging.ErrorLevel))...)
 }
 
 func (s *Server) OnBoot(eng gnet.Engine) (action gnet.Action) {

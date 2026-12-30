@@ -1,0 +1,78 @@
+x-common: &common
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options:
+      max-size: 20m
+      max-file: "5"
+
+x-client: &client
+  <<: *common
+  build: ./deploy/client
+  networks: [soak]
+  environment:
+    CLIENT_TPS: ${CLIENT_TPS:-50}
+  depends_on:
+    adapter:
+      condition: service_healthy
+  stop_grace_period: 20s
+
+services:
+  mongodb40:
+    <<: *common
+    image: mongo:4.0
+    networks: [soak]
+    command: ["mongod", "--bind_ip_all", "--wiredTigerCacheSizeGB", "0.25"]
+    volumes:
+      - mongo40-data:/data/db
+      - mongo40-config:/data/configdb
+    healthcheck:
+      test: ["CMD", "mongo", "--quiet", "--eval", "quit(db.adminCommand({ping: 1}).ok ? 0 : 1)"]
+      interval: 10s
+      timeout: 5s
+      start_period: 15s
+      retries: 6
+
+  adapter:
+    <<: *common
+    build: .
+    networks: [soak, default]
+    command: ["-config=/etc/mongo-adapter.yaml"]
+    depends_on:
+      mongodb40:
+        condition: service_healthy
+    volumes:
+      - type: bind
+        source: ${ADAPTER_CONFIG:-./deploy/local/adapter.yaml}
+        target: /etc/mongo-adapter.yaml
+        read_only: true
+        bind:
+          create_host_path: false
+      - adapter-oplog:/var/lib/mongo-adapter
+    ports:
+      - "127.0.0.1:${ADAPTER_HTTP_PORT:-8080}:8080"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/health"]
+      interval: 5s
+      timeout: 3s
+      start_period: 30s
+      retries: 6
+    stop_grace_period: 35s
+
+  client1:
+    <<: *client
+    command: ["client1"]
+
+  client2:
+    <<: *client
+    command: ["client2"]
+
+networks:
+  soak:
+    internal: true
+  default: {}
+
+volumes:
+  mongo40-data:
+  mongo40-config:
+  adapter-oplog:

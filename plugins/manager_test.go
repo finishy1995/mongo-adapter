@@ -129,3 +129,23 @@ func TestRunReportsAndStops(t *testing.T) {
 		t.Fatal("metrics ticker did not stop")
 	}
 }
+
+func TestHTTPSnapshotWithoutLogPlugins(t *testing.T) {
+	m := &Metrics{}
+	m.Observe(protocol.RequestEvent{Command: "insert", Success: true, Duration: time.Millisecond})
+	m.Observe(protocol.RequestEvent{Command: "find", Success: true, Duration: 2 * time.Millisecond})
+	m.Observe(protocol.RequestEvent{Command: "update", Duration: 3 * time.Millisecond})
+	if w := m.takeWindow(); w.count != 0 || w.find+w.insert+w.update+w.delete != 0 {
+		t.Fatal("unexpected log reporting")
+	}
+	m.Observe(protocol.RequestEvent{Command: "delete", Success: true})
+	want := Traffic{Requests: 4, Success: 3, Failed: 1, Insert: 1, Find: 1, Delete: 1, TPS: 2, AvgMS: 2, MaxMS: 3}
+	if got := m.Snapshot(); got != want || m.Snapshot() != want {
+		t.Fatal(got)
+	}
+	m.takeWindow()
+	m.takeWindow()
+	if got := m.Snapshot(); got.TPS != 0 || got.MaxMS != 0 || got.Requests != 4 {
+		t.Fatal(got)
+	}
+}

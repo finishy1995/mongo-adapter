@@ -1,0 +1,10 @@
+**
+!go.mod
+!go.sum
+!*.go
+!library/log/*.go
+!mirror/*.go
+!network/*.go
+!plugins/*.go
+!protocol/*.go
+**/*_test.go

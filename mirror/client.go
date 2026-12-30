@@ -43,8 +43,17 @@ func Connect(uri string, cfg Config) (*Verifier, error) {
 		_ = v.log.db.Close()
 		return nil, errors.New("cannot initialize mirror client, check -mirror-uri")
 	}
+	v.ping = func(ctx context.Context) error { return client.Ping(ctx, nil) }
 	v.start(executor(client), client.Disconnect)
 	return v, nil
+}
+
+// Ping uses the existing pool. Never reconnect a stopped verification window.
+func (v *Verifier) Ping(ctx context.Context) error {
+	if v.halted() || v.ping == nil {
+		return errors.New("mirror disconnected")
+	}
+	return v.ping(ctx)
 }
 
 func executor(client *mongo.Client) executeFunc {

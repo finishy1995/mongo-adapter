@@ -1,0 +1,13 @@
+# Copy to deploy/local/adapter.yaml. Replace the placeholder with the Atlas
+# SRV URI for an isolated 8.0 target. Keep this file out of version control.
+uri: 'mongodb://mongodb40:27017'
+mirror-uri: 'REPLACE_WITH_ATLAS_SRV_URI'
+mirror-oplog: /var/lib/mongo-adapter
+listen: '0.0.0.0:27017'
+http-listen: '0.0.0.0:8080'
+plugins: status,tps
+loglevel: INFO
+mirror-queue: 4096
+mirror-bytes: 134217728
+mirror-timeout: 10s
+mirror-retries: 2
