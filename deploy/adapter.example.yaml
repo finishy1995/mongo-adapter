@@ -1,10 +1,16 @@
 # Copy to deploy/local/adapter.yaml. Replace the placeholder with the Atlas
 # SRV URI for an isolated 8.0 target. Keep this file out of version control.
-uri: 'mongodb://mongodb40:27017'
-mirror-uri: 'REPLACE_WITH_ATLAS_SRV_URI'
-# Legacy:Target percentages. Target reads use the shared mirror account
-# and may return stale data. Keep 100:0 for the read-after-write soak test.
-read-split: '100:0'
+# Larger priorities go first. This soak test requires immediate visibility.
+# For a 70/30 split on trusted clients, set read-percent to 70 and 40.
+targets:
+  - mode: forward
+    uri: 'mongodb://mongodb40:27017'
+    priority: 100
+    read-percent: 100
+  - mode: parse
+    uri: 'REPLACE_WITH_ATLAS_SRV_URI'
+    priority: 50
+    read-percent: 0
 mirror-oplog: /var/lib/mongo-adapter
 listen: '0.0.0.0:27017'
 http-listen: '0.0.0.0:8080'

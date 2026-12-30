@@ -170,7 +170,7 @@ type connectionContext interface {
 	SetContext(any)
 }
 
-func forward(ctx context.Context, c connectionContext, op int32, doc bson.D) bson.Raw {
+func forward(ctx context.Context, c connectionContext, op int32, doc bson.D) (bson.Raw, error) {
 	if c == nil {
 		return handleCommand(ctx, doc)
 	}
@@ -179,16 +179,16 @@ func forward(ctx context.Context, c connectionContext, op int32, doc bson.D) bso
 		if op == OP_QUERY && strings.EqualFold(doc[0].Key, "getLastError") {
 			for _, e := range doc[1:] {
 				if e.Key != "$db" && !(e.Key == "w" && e.Value == int32(1)) {
-					return encodeReply(bson.M{"ok": 0, "errmsg": "unsupported getLastError option"})
+					return encodeReply(bson.M{"ok": 0, "errmsg": "unsupported getLastError option"}), nil
 				}
 			}
 			if last.err != "" {
-				return encodeReply(bson.M{"ok": 1, "n": last.n, "err": last.err, "code": last.code})
+				return encodeReply(bson.M{"ok": 1, "n": last.n, "err": last.err, "code": last.code}), nil
 			}
-			return encodeReply(bson.M{"ok": 1, "n": last.n, "err": nil})
+			return encodeReply(bson.M{"ok": 1, "n": last.n, "err": nil}), nil
 		}
 	}
-	result := handleCommand(ctx, doc)
+	result, err := handleCommand(ctx, doc)
 	if op == OP_INSERT || op == OP_UPDATE || op == OP_DELETE {
 		n, _ := result.Lookup("n").AsInt64OK()
 		last := lastWrite{n: int32(n)}
@@ -207,5 +207,5 @@ func forward(ctx context.Context, c connectionContext, op int32, doc bson.D) bso
 		}
 		c.SetContext(last)
 	}
-	return result
+	return result, err
 }

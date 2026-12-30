@@ -15,7 +15,7 @@ type sourceConfig struct {
 	seeds      []string
 	listener   string
 	advertised string
-	targets    []string
+	excluded   []string
 }
 
 // The raw connection carries the application's own authentication. Accept
@@ -25,7 +25,7 @@ func parseSource(uri, target, listen string) (sourceConfig, error) {
 	if _, _, err := net.SplitHostPort(listen); err != nil {
 		return s, errors.New("invalid -listen address")
 	}
-	const invalid = "mirror mode requires plain mongodb://host[:port] or mongodb://host1,host2/?replicaSet=name, clients authenticate directly"
+	const invalid = "forward mode requires plain mongodb://host[:port] or mongodb://host1,host2/?replicaSet=name, clients authenticate directly"
 	rest, ok := strings.CutPrefix(uri, "mongodb://")
 	authority, query, _ := strings.Cut(rest, "?")
 	authority = strings.TrimSuffix(authority, "/")
@@ -54,16 +54,10 @@ func parseSource(uri, target, listen string) (sourceConfig, error) {
 			return s, errors.New(invalid)
 		}
 	}
-	dst, err := url.Parse(target)
-	if err != nil || dst.Host == "" || (dst.Scheme != "mongodb" && dst.Scheme != "mongodb+srv") {
-		return s, errors.New("invalid -mirror-uri")
-	}
-	for _, host := range strings.Split(dst.Host, ",") {
-		addr := endpoint(host)
-		if addr == "" || pointsAtListener(addr, listen) {
-			return s, errors.New("invalid -mirror-uri or mirror points at adapter listener")
+	if target != "" {
+		if err := s.excludeTarget(target); err != nil {
+			return s, err
 		}
-		s.targets = append(s.targets, addr)
 	}
 	for _, host := range strings.Split(authority, ",") {
 		addr := endpoint(host)
@@ -90,6 +84,27 @@ func parseSource(uri, target, listen string) (sourceConfig, error) {
 		s.primary = "mongodb://" + strings.Join(s.seeds, ",") + "/?replicaSet=" + url.QueryEscape(s.setName)
 	}
 	return s, nil
+}
+
+// Reject overlaps between any two deployments, including seeds learned
+// later by the forwarding primary's replica set monitor.
+func (s *sourceConfig) excludeTarget(uri string) error {
+	dst, err := url.Parse(uri)
+	if err != nil || dst.Host == "" || (dst.Scheme != "mongodb" && dst.Scheme != "mongodb+srv") {
+		return errors.New("invalid target MongoDB URI")
+	}
+	var addrs []string
+	for _, host := range strings.Split(dst.Host, ",") {
+		addr := endpoint(host)
+		if addr == "" || !s.allowMember(addr) || slices.ContainsFunc(s.seeds, func(seed string) bool {
+			return sameEndpoint(seed, addr)
+		}) {
+			return errors.New("invalid target address or overlap with another target or listener")
+		}
+		addrs = append(addrs, addr)
+	}
+	s.excluded = append(s.excluded, addrs...)
+	return nil
 }
 
 func endpoint(host string) string {
@@ -125,7 +140,7 @@ func pointsAtListener(addr, listen string) bool {
 func (s sourceConfig) allowMember(addr string) bool {
 	normalized := endpoint(addr)
 	return normalized != "" && !pointsAtListener(normalized, s.listener) &&
-		!sameEndpoint(normalized, s.advertised) && !slices.ContainsFunc(s.targets, func(t string) bool {
+		!sameEndpoint(normalized, s.advertised) && !slices.ContainsFunc(s.excluded, func(t string) bool {
 		return sameEndpoint(normalized, t)
 	})
 }
@@ -148,7 +163,7 @@ func (s *sourceConfig) setExposure(addr string) error {
 	h, _, err := net.SplitHostPort(addr)
 	if err != nil || net.ParseIP(h).IsUnspecified() || endpoint(addr) != addr ||
 		slices.ContainsFunc(s.seeds, func(seed string) bool { return sameEndpoint(addr, seed) }) ||
-		slices.ContainsFunc(s.targets, func(t string) bool { return sameEndpoint(addr, t) }) {
+		slices.ContainsFunc(s.excluded, func(t string) bool { return sameEndpoint(addr, t) }) {
 		return errors.New("replica set -expose must be a client-reachable adapter host:port separate from the source and mirror")
 	}
 	s.advertised = addr

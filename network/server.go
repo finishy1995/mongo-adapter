@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"finishy1995/mongo-adapter/library/log"
+	"finishy1995/mongo-adapter/mirror"
 	"finishy1995/mongo-adapter/protocol"
 
 	"github.com/panjf2000/gnet/v2"
@@ -22,6 +23,8 @@ type Server struct {
 	eng            gnet.Engine
 	address        string
 	protocolServer *protocol.Server
+	Mirrors        *mirror.Router
+	writeMu        sync.Mutex
 	workers        sync.WaitGroup
 	lifetime       context.Context
 	shutdown       context.CancelFunc
@@ -109,7 +112,7 @@ func (s *Server) OnOpen(c gnet.Conn) (out []byte, action gnet.Action) {
 	}
 	c.SetContext(d)
 	s.waker.open(d.loop, s.IdleWake)
-	s.workers.Go(func() { d.serve(s.protocolServer, s.lifetime) })
+	s.workers.Go(func() { d.serve(s) })
 	log.Infof("New client connection established, addr: %s", c.RemoteAddr())
 	return
 }
@@ -161,20 +164,22 @@ type translation struct {
 	response protocol.Response
 }
 
-func (d *translation) serve(s *protocol.Server, lifetime context.Context) {
+func (d *translation) serve(s *Server) {
+	streams := s.Mirrors.NewStreams(nil)
+	defer streams.Close()
 	var session protocol.Session
 	defer session.Close()
 	for frame := range d.jobs {
 		ctx := d.ctx
 		// A client can legitimately disconnect immediately after sending
 		// a write with no reply. Finish admitted writes until server shutdown.
-		if lifetime != nil && protocol.NoReply(frame) {
-			ctx = lifetime
+		if s.lifetime != nil && protocol.NoReply(frame) {
+			ctx = s.lifetime
 		}
 		if ctx.Err() != nil {
 			return
 		}
-		response := s.Execute(ctx, &session, frame)
+		response := s.execute(ctx, &session, streams, frame)
 		if cap(frame) <= 4096 {
 			clear(frame)
 		}
@@ -195,6 +200,41 @@ func (d *translation) serve(s *protocol.Server, lifetime context.Context) {
 			return
 		}
 	}
+}
+
+// Parsed primaries execute on independent socket workers. Serialize only
+// mirrored writes across them so all journals observe the primary's order.
+// No driver call or lock wait runs on the gnet loop.
+func (s *Server) execute(ctx context.Context, session *protocol.Session, streams mirror.Streams, frame []byte) protocol.Response {
+	if s.Mirrors == nil || len(frame) == 0 {
+		return s.protocolServer.Execute(ctx, session, frame)
+	}
+	name, _ := protocol.CommandName(frame)
+	if cmd, ok := s.Mirrors.RouteRead(frame, name); ok {
+		start := time.Now()
+		reply := s.Mirrors.Read(ctx, cmd)
+		return s.protocolServer.RoutedReply(ctx, session, cmd.RoutedCommand, start, reply)
+	}
+	if read, known := protocol.MirrorRead(name); known && !read {
+		s.writeMu.Lock()
+		defer s.writeMu.Unlock()
+		if ctx.Err() != nil {
+			return protocol.Response{}
+		}
+	}
+	id := binary.LittleEndian.Uint32(frame[4:])
+	streams.Forwarded(frame, id, true, name)
+	response := s.protocolServer.Execute(ctx, session, frame)
+	reply := response.PrimaryReply()
+	if len(reply) == 0 {
+		streams.Close()
+	} else {
+		if protocol.IsHandshake(name) {
+			s.Mirrors.ObserveHello(reply)
+		}
+		streams.Forwarded(reply, id, false, "")
+	}
+	return response
 }
 
 // Run executes on this socket's event loop. It can safely resume buffered

@@ -23,7 +23,7 @@ type Relay struct {
 	Primary    string
 	ReplicaSet *ReplicaSet
 	Expose     string
-	Mirror     *mirror.Verifier
+	Mirrors    *mirror.Router
 	Hook       protocol.Hook
 	IdleWake   time.Duration
 	writes     list.List // one ingress loop owns write admission across all sockets
@@ -33,7 +33,7 @@ type Relay struct {
 
 type pair struct {
 	client, primary gnet.Conn
-	stream          *mirror.Stream
+	streams         mirror.Streams
 	cancel          context.CancelFunc
 	term            context.Context
 	stopRetire      func() bool
@@ -60,7 +60,7 @@ func (r *Relay) ListenAndServe(address string) error {
 }
 
 func (r *Relay) ListenAndServeContext(ctx context.Context, address string, ready func()) error {
-	log.Infof("Starting raw primary relay on %s with asynchronous verification", address)
+	log.Infof("Starting raw primary relay on %s", address)
 	err := run(ctx, address, r, ready, gnet.WithNumEventLoop(1))
 	r.readers.Wait()
 	return err
@@ -108,13 +108,13 @@ func (r *Relay) OnOpen(c gnet.Conn) ([]byte, gnet.Action) {
 		if !r.flush(p) {
 			return nil, gnet.Close
 		}
-		if r.Mirror.SplitReads() {
+		if r.Mirrors.SplitReads() {
 			p.resume()
 		}
 		return nil, gnet.None
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	p := &pair{client: c, stream: r.Mirror.NewStream(r.Hook), cancel: cancel}
+	p := &pair{client: c, streams: r.Mirrors.NewStreams(r.Hook), cancel: cancel}
 	c.SetContext(p)
 	loop := c.EventLoop()
 	r.waker.open(loop, r.IdleWake)
@@ -164,7 +164,7 @@ func (r *Relay) OnClose(c gnet.Conn, _ error) gnet.Action {
 		p.stopRetire()
 	}
 	if !p.sending {
-		p.stream.Close()
+		p.streams.Close()
 	}
 	for _, d := range p.up.queue {
 		if d.write != nil {
@@ -240,7 +240,7 @@ func (r *Relay) OnTraffic(c gnet.Conn) gnet.Action {
 	}
 	fromClient := c == p.client
 	for {
-		if fromClient && r.Mirror.SplitReads() && (p.primary == nil || p.waiting) {
+		if fromClient && r.Mirrors.SplitReads() && (p.primary == nil || p.waiting) {
 			if c.InboundBuffered() > 2*protocol.MaxMessageSize {
 				return gnet.Close
 			}
@@ -268,9 +268,9 @@ func (p *pair) send(peer gnet.Conn, frame []byte, id uint32, request bool, name 
 	p.sending = true
 	n, err := peer.Write(frame)
 	p.sending = false
-	p.stream.Forwarded(frame, id, request, name)
+	p.streams.Forwarded(frame, id, request, name)
 	if p.closed {
-		p.stream.Close()
+		p.streams.Close()
 		return false
 	}
 	return err == nil && n == len(frame)
@@ -313,8 +313,8 @@ func (r *Relay) forward(p *pair, frame []byte, fromClient bool) bool {
 		return ok
 	}
 
-	if r.Mirror.SplitReads() {
-		if cmd, target := r.Mirror.RouteRead(frame, name); target {
+	if r.Mirrors.SplitReads() {
+		if cmd, target := r.Mirrors.RouteRead(frame, name); target {
 			r.startRead(p, cmd)
 			return true
 		}
@@ -323,7 +323,7 @@ func (r *Relay) forward(p *pair, frame []byte, fromClient bool) bool {
 		}
 	}
 	read, known := protocol.MirrorRead(name)
-	write := known && !read
+	write := r.Mirrors != nil && known && !read
 	queued := p.primary == nil || len(p.up.queue) != 0 || write && r.writes.Len() != 0
 	if queued && p.up.bytes+len(frame) > 2*protocol.MaxMessageSize {
 		return false
@@ -331,7 +331,7 @@ func (r *Relay) forward(p *pair, frame []byte, fromClient bool) bool {
 	if queued {
 		// Reserve this operation's place now. Share its owned copy until
 		// dialing or the preceding primary write has finished.
-		wire, _ := p.stream.Capture(frame, true, name, nil)
+		wire := p.streams.Queue(frame, id, name)
 		d := &delivery{id: id, data: wire}
 		if write {
 			d.write = r.writes.PushBack(p)
@@ -373,8 +373,8 @@ func (r *Relay) discovery(p *pair, frame []byte, id uint32, request bool, name s
 		return frame
 	}
 	delete(p.hellos, id)
-	if r.Mirror != nil {
-		r.Mirror.ObserveHello(frame)
+	if r.Mirrors != nil {
+		r.Mirrors.ObserveHello(frame)
 	}
 	if r.ReplicaSet == nil {
 		return frame
@@ -396,13 +396,13 @@ func (p *pair) resume() {
 	}
 }
 
-func (r *Relay) startRead(p *pair, cmd protocol.RoutedCommand) {
+func (r *Relay) startRead(p *pair, cmd mirror.Read) {
 	ctx, cancel := context.WithCancel(context.Background())
 	p.waiting, p.cancelRead = true, cancel
 	loop := p.client.EventLoop()
 	start := time.Now()
 	r.readers.Go(func() {
-		reply := r.Mirror.Read(ctx, cmd)
+		reply := r.Mirrors.Read(ctx, cmd)
 		if ctx.Err() != nil {
 			return
 		}

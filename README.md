@@ -1,6 +1,6 @@
 # mongo-adapter
 
-A Go proxy for MongoDB command traffic. The default mode translates commands through the MongoDB Go driver. Optional [mirror mode](#mirror-mode) relays writes to a single server or the [current primary of a legacy replica set](#legacy-replica-set-source) and replays them in order to a separate target. [Read splitting](#read-splitting) is optional. An [asynchronous checker](#compatibility-findings) records potential version differences.
+A Go proxy for MongoDB command traffic. [Configure targets](#target-configuration) to forward wire traffic or translate commands through the Go driver. The highest-priority target handles writes. Optional [mirror mode](#mirror-mode) replays acknowledged writes in order on each additional target. [Read splitting](#read-splitting) is optional. An [asynchronous checker](#compatibility-findings) records potential version differences.
 
 ## Docker Compose soak test
 
@@ -13,10 +13,10 @@ mkdir -p -m 700 deploy/local
 test -e deploy/local/adapter.yaml || install -m 644 deploy/adapter.example.yaml deploy/local/adapter.yaml
 ```
 
-Edit only `mirror-uri` in `deploy/local/adapter.yaml` for a first run. Paste the Atlas SRV URI inside single quotes, with special characters in the credentials percent-encoded. The URI's default database does not redirect the workload. The commands select `mongo_adapter_soak.orders`.
+Replace `REPLACE_WITH_ATLAS_SRV_URI` in the second target's `uri` in `deploy/local/adapter.yaml`. Paste the Atlas SRV URI inside single quotes, with special characters in the credentials percent-encoded. The URI's default database does not redirect the workload. The commands select `mongo_adapter_soak.orders`.
 
 ```yaml
-mirror-uri: 'mongodb+srv://USER:PASSWORD@CLUSTER.mongodb.net/?retryWrites=true&w=majority'
+uri: 'mongodb+srv://USER:PASSWORD@CLUSTER.mongodb.net/?retryWrites=true&w=majority'
 ```
 
 The parent directory keeps the file private on the host. Compose mounts just the file read-only for the non-root adapter. Git and the Docker build context exclude `deploy/local/`. The image includes TLS root certificates. Neither MongoDB port is published. Only the adapter has outbound network access.
@@ -44,21 +44,64 @@ To pause the workload, run `docker compose stop client1 client2`. Wait for `pend
 
 For a disposable local test, `python3 e2e/compose_smoke.py` supplies its own temporary 8.0 container and configuration, checks both HTTP endpoints on a random loopback port, restarts the workload and compares the two databases. This stack was tested on Linux amd64 with MongoDB 4.0.28 and 8.0.38 standalones. A separate isolated test used SRV and TXT records, required TLS with a temporary trusted CA and authenticated with SCRAM-SHA-256. No live Atlas cluster or multi-day run was tested.
 
+## Target configuration
+
+Run `./mongo-adapter -config=adapter.yaml`. Edit `targets` and restart to switch modes or adjust shares. For a single driver-backed target, use the following file.
+
+```yaml
+listen: '127.0.0.1:37017'
+expose: '127.0.0.1:37017'
+targets:
+  - mode: parse
+    uri: 'mongodb://127.0.0.1:47017/?directConnection=true'
+    priority: 100
+    read-percent: 100
+```
+
+To keep the existing primary connection and replay writes to a parsed target, use the following configuration. Only enable split reads on a [trusted listener](#read-splitting). Prepare matching data and indexes before starting.
+
+```yaml
+listen: '127.0.0.1:37017'
+mirror-oplog: /var/lib/mongo-adapter/window-01
+targets:
+  - mode: forward
+    uri: 'mongodb://127.0.0.1:27017'
+    priority: 100
+    read-percent: 70
+  - mode: parse
+    uri: 'mongodb://127.0.0.1:47017/?directConnection=true'
+    priority: 50
+    read-percent: 40
+```
+
+| Per-target key | Meaning |
+| --- | --- |
+| `mode` | Required. `forward` keeps the client's authenticated wire connection. `parse` translates commands with the target's driver and credentials. |
+| `uri` | Required. Forwarding uses a plain host or [replica set seeds](#legacy-replica-set-source). Parsed targets use their own MongoDB URIs. Use separate deployments. |
+| `priority` | Integer, default 0. Larger values come first. Ties keep YAML order. |
+| `read-percent` | Integer 0–100, default 0. Requested percentage points of eligible initial reads. |
+
+The first target after sorting is the primary. It can use either mode, including standalone forwarding without a journal. All subsequent targets must use `parse` because replay runs over independent driver connections. Each gets its own ordered copy of acknowledged writes, even with a zero read share. Only the primary determines the write response. Priority does not enable automatic promotion.
+
+Allocate reads in priority order, capping each share at the remaining percentage. **70 and 40 become 70 and 30.** With three targets, 50, 35 and 30 become 50, 35 and 15. The primary takes any unallocated remainder. Omitting all shares sends all reads to the primary. To send all eligible reads to mirrors, set the primary share to 0 and request at least 100 in total on the remaining targets.
+
+Existing flat YAML and CLI settings still work. `uri` alone selects one parsed target. Adding `mirror-uri` selects a forwarded primary and one parsed mirror, with the original `read-split` syntax. Choose either `targets` or these flat routing settings in a given invocation. Mixing them, including via flags, fails startup. Other settings such as `listen`, `plugins`, `mirror-oplog` and `mirror-timeout` stay at the top level. Explicit flags override these settings.
+
 ## Configuration and HTTP monitoring
 
-`-config=PATH` reads one YAML mapping. Use the CLI flag names without the leading dash and scalar values as in [the example](deploy/adapter.example.yaml). Explicit flags override file settings in either order. To run the image independently, build it with `docker build -t mongo-adapter .`, mount the file at `/etc/mongo-adapter.yaml` and pass `-config=/etc/mongo-adapter.yaml`. Mount durable storage at `/var/lib/mongo-adapter` for mirror mode.
+`-config=PATH` reads one YAML mapping. See the [Compose example](deploy/adapter.example.yaml) for a two-target setup with all reads on the primary. To run the image independently, build it with `docker build -t mongo-adapter .`, mount the file at `/etc/mongo-adapter.yaml` and pass `-config=/etc/mongo-adapter.yaml`. Mount durable storage at `/var/lib/mongo-adapter` for mirror mode.
 
 `-http-listen=127.0.0.1:8080` enables a separate, unauthenticated HTTP listener in either mode. It defaults to off outside Compose. Keep it private. Responses contain no URIs, credentials or request bodies.
 
 | Endpoint | Result |
 | --- | --- |
 | `GET /health` | HTTP 200 once the listener has started and the configured databases pass their latest ping. HTTP 503 during startup, a failed ping, a mirror gap or shutdown. Check `primary_ok`, `target_ok` (mirror mode) and `gap`. |
-| `GET /status` | HTTP 200 even when unhealthy. Includes health, `uptime_seconds`, `traffic` and, in mirror mode, `mirror`. |
+| `GET /status` | HTTP 200 even when unhealthy. Includes health, `uptime_seconds`, `traffic` and `targets` in priority order. Each entry shows `primary`, `mode`, `priority`, `read_percent`, `effective_read_percent`, `ok` and its own `mirror` statistics when applicable. |
 | `GET /compatibility` | Mirror mode only. In-memory risk findings, ordered by descending hit count. Includes database and collection names. |
 
 Probes run in the background every five seconds with a three-second timeout. A ping does not establish write permissions or data agreement. `traffic.tps`, `avg_ms` and `max_ms` describe the last complete second. Request, success, failure and successful CRUD counts accumulate for the process lifetime. Mirror mode observes routed reads and captured writes. HTTP snapshots work independently of log plugins.
 
-Check these fields under `mirror` in `/status`. All times below are milliseconds.
+With exactly one mirror, the original top-level `mirror` field remains available. With multiple mirrors, use `targets[i].mirror`. Health requires every target to pass. Any stopped mirror sets `gap`. With multiple mirrors, `target_index` in logs and `target` in `/compatibility` refer to the same zero-based position in `/status.targets` (primary at 0). All times below are milliseconds.
 
 | Field | Meaning |
 | --- | --- |
@@ -89,7 +132,7 @@ Connect clients to `mongodb://127.0.0.1:37017/?directConnection=true`. Keep the 
 | --- | --- | --- |
 | `-config` | Off | Mounted YAML settings |
 | `-http-listen` | Off | [HTTP health and status](#configuration-and-http-monitoring) bind address |
-| `-uri` | Required | Upstream MongoDB URI |
+| `-uri` | Required without `targets` | Upstream MongoDB URI |
 | `-listen` | `0.0.0.0:27017` | TCP bind address |
 | `-expose` | `127.0.0.1:27017` | Address clients receive during discovery |
 | `-loglevel` | `INFO` | `DEBUG`, `INFO`, `WARN`, `ERROR` |
@@ -100,7 +143,7 @@ Metrics log at INFO once per active second. `status` reports request count, succ
 
 ### Single-target concurrency
 
-Omit `-mirror-uri` for driver-based translation. The gnet loop frames input and runs completion hooks. Each client has its own worker for BSON processing, driver calls and legacy cursor state. A slow query or an exhaust cursor on one socket allows other sockets to keep running. Commands on the **same socket** execute in order, including pipelined writes followed by `getLastError`. Use separate client connections for parallel queries. The target's driver pool and server capacity still limit concurrency. A URI with `maxPoolSize=1` allows only one checked-out connection per server.
+Use a single `parse` target or `-uri` alone for driver-based translation. The gnet loop frames input and runs completion hooks. Each client has its own worker for BSON processing, driver calls and legacy cursor state. A slow query or an exhaust cursor on one socket allows other sockets to keep running. Commands on the **same socket** execute in order, including pipelined writes followed by `getLastError`. Use separate client connections for parallel queries. The target's driver pool and server capacity still limit concurrency. A URI with `maxPoolSize=1` allows only one checked-out connection per server.
 
 A client disconnect cancels a blocked query and releases its driver pool slot. An admitted write with no reply can finish after a disconnect. Shutdown cancels outstanding work and waits for worker cleanup before disconnecting the driver. A connection with more than two maximum-size messages of unread input (96,000,000 bytes) is closed to bound pipelined data. On Unix the worker uses one additional file descriptor per client for replies. If the descriptor cannot be duplicated, the event loop handles output. Allow for both client and driver descriptors when sizing the process limit.
 
@@ -108,7 +151,7 @@ For most commands the adapter preserves ordered BSON directly, removes client se
 
 ## Mirror mode
 
-Use a trusted, private listener and an **isolated, disposable target**. Prepare the target with matching data, indexes, collation and validators. Initial copies and catch-up synchronization belong to external tools such as MongoShake. Verify the tool's version and topology support separately. Stop the external writer at handover and keep all relevant writers on this route. Keep other applications, triggers and downstream side effects off the target. Use a separate target identity with only the permissions needed for the selected data. Never point both URIs at the same deployment, even through aliases.
+Use a trusted, private listener and an **isolated, disposable target**. Prepare the target with matching data, indexes, collation and validators. Initial copies and catch-up synchronization belong to external tools such as MongoShake. Verify the tool's version and topology support separately. Stop the external writer at handover and keep all relevant writers on this route. Keep other applications, triggers and downstream side effects off the target. Use a separate target identity with only the permissions needed for the selected data. Keep all deployments distinct, including through aliases.
 
 ```sh
 go build -o mongo-adapter .
@@ -118,7 +161,7 @@ go build -o mongo-adapter .
   -mirror-oplog=/var/lib/mongo-adapter/window-01
 ```
 
-Each client gets a dedicated plain TCP connection to the legacy primary. Clients authenticate directly on this socket. Omit credentials, database names and TLS options from the source URI. Legacy traffic retains its original wire frames except for discovery rewriting and mixed cursor cleanup. The target uses Go Driver v2.11.0, its own identity and sessions. Target replies preserve the request's `responseTo` and omit target clocks.
+With a `forward` primary, each client gets a dedicated plain TCP connection to the legacy primary. Clients authenticate directly on this socket. Omit credentials, database names and TLS options from the source URI. Legacy traffic retains its original wire frames except for discovery rewriting and mixed cursor cleanup. The target uses Go Driver v2.11.0, its own identity and sessions. Target replies preserve the request's `responseTo` and omit target clocks.
 
 For a fixed address, use one source host and port, optionally followed by `/?directConnection=true`. Connect the application to `mongodb://127.0.0.1:37017/?directConnection=true&retryWrites=false`. This mode leaves all handshakes unchanged and ignores `-expose`. Use the replica set configuration below to follow elections.
 
@@ -140,7 +183,7 @@ For a fixed address, use one source host and port, optionally followed by `/?dir
 
 ### Read splitting
 
-Set `-read-split=30:70` on the CLI or `read-split: '30:70'` in YAML. A quoted space-separated pair such as `'30 70'` also works. Restart with the same journal to change the split. Only mirror mode can split reads.
+Use [per-target percentages](#target-configuration) in a `targets` list. For the legacy two-URI format, set `-read-split=30:70` on the CLI or `read-split: '30:70'` in YAML. A quoted space-separated pair such as `'30 70'` also works. Restart with the same journal to change the split. Only mirror mode can split reads.
 
 | Legacy / Target | Behavior for eligible reads |
 | --- | --- |
@@ -149,13 +192,13 @@ Set `-read-split=30:70` on the CLI or `read-split: '30:70'` in YAML. A quoted sp
 | `30:70` | Three of every ten go to legacy, seven to target. |
 | `0:100` | All go to target. Handshakes, authentication and writes stay on legacy. |
 
-**Access control.** Enabling target reads makes the permissions of the shared `-mirror-uri` account available to every client with network access to the listener. Source-side authentication and per-user permissions do not protect target reads. Use only on a private, trusted, single-tenant listener with a narrowly scoped target account. Leave target reads off for clients with different privileges.
+**Access control.** Enabling target reads makes the permissions of each selected mirror's shared account available to every client with network access to the listener. Source-side authentication and per-user permissions do not protect target reads. Use only on a private, trusted, single-tenant listener with a narrowly scoped target account. Leave target reads off for clients with different privileges.
 
 Weighted round robin applies across connections to initial `find`, `count`, `distinct` and supported finite read-only `aggregate` requests. Each gets one destination and one reply. Target reads use the driver pool independently of ordered write replay. The relay serializes commands per socket in split mode. It still needs legacy connectivity at `0:100`. A slow read on one socket can proceed concurrently with reads on other sockets, subject to pool capacity.
 
-**Eventual consistency.** Target reads keep their share during replay lag, even immediately after a write. A stale result is possible. A target error is returned to the client without sending the query again. When replay has stopped with `gap=true`, new reads go to legacy. Reserved databases, system collections, transactions, causal or snapshot reads, streaming requests and unsupported pipelines stay on legacy. Keep compression disabled.
+**Eventual consistency.** Target reads keep their share during replay lag, even immediately after a write. A stale result is possible. A target error is returned to the client without sending the query again. When a mirror stops with `gap=true`, its share of new reads goes to the primary. Healthy mirrors keep their shares. Reserved databases, system collections, transactions, causal or snapshot reads, streaming requests and unsupported pipelines stay on legacy. Keep compression disabled.
 
-Cursor operations stay with the originating deployment, including across pooled client sockets. The adapter maps target cursors to random IDs, checks the namespace and session, and splits mixed `killCursors` lists. It retains up to 256 live target cursors and expires idle entries after five minutes. These client cursors do not survive restart. Continuations do not consume split slots.
+Cursor operations stay with the originating deployment, including across pooled client sockets. The adapter maps target cursors to random IDs, checks the namespace and session, and splits mixed `killCursors` lists. It retains up to 256 live cursors per mirror and expires idle entries after five minutes. These client cursors do not survive restart. Continuations do not consume split slots.
 
 ### Compatibility findings
 
@@ -193,6 +236,11 @@ The [loopback suite](network/replica_test.go) exercises Go Driver v1.17.4 with t
 
 ### Admission order and restart
 
+For a parsed primary, socket workers serialize mirrored writes across clients while reads can proceed concurrently. A driver error without a confirmed primary reply stops replay of an ambiguous write. With a forwarded primary, admission runs on the relay loop as described below. Each mirror has its own queue, byte budget, worker, journal, checker and checkpoint. Size memory and disk for the sum of these per-mirror resources.
+
+The first journal is `mirror-oplog/oplog.db`. Additional journals live in `mirror-2/oplog.db`, `mirror-3/oplog.db` and so on under that directory, assigned by sorted URI. Keep the entire directory together. Reordering mirrors or changing read percentages preserves their identities. Switching between the legacy two-URI format and its equivalent target list preserves the original journal. Changing the primary, its mode or the mirror set requires realigning the data and opening a fresh window. If any writes occurred while a mirror was absent, realign it before enabling it again.
+
+
 1. One gnet loop handles both directions across sockets. On a ready legacy connection it forwards the frame before capturing it in memory. The loop assigns a monotonic 64-bit `seq` to replayable operations and matches replies by socket and `responseTo`. Ordinary reads bypass the journal unless explicitly comparing results.
 2. Acknowledged CRUD writes across sockets reach the primary one at a time. Only the preceding write's matching primary acknowledgement releases the next one during normal operation. Reads can overlap writes. When dialing or waiting for a preceding write, the relay queues the frame in socket order and shares its owned copy with the journal.
 3. A single target worker takes the next acknowledged operation from memory immediately. A missing earlier reply blocks later writes. The replay worker updates `applied` in memory. Live forwarding, replay dispatch, retries and completion do not wait for disk. Only recovery of older entries reads them from the journal.
@@ -219,7 +267,7 @@ The worker logs the sequence, command, difference, target error code and any rul
 
 ### When the target stops
 
-An unresolved discrepancy, failed correction, exhausted retry, uncertain mutation, unsafe capture gap or queue limit sets `gap=true` and disconnects the target. The primary relay continues. The adapter persists the stop reason and retains committed, unprocessed records. No timer or normal restart reopens this window. If a storage failure also prevents recording the stop marker, quarantine the volume before restarting.
+An unresolved discrepancy, failed correction, exhausted retry, uncertain mutation, unsafe capture gap or queue limit sets `gap=true` and disconnects the target. The primary and other mirrors continue. The adapter persists the stop reason and retains committed, unprocessed records. No timer or normal restart reopens this window. If a storage failure also prevents recording the stop marker, quarantine the volume before restarting.
 
 1. Read `[MIRROR]` logs for the affected sequence and reason. Retain the old oplog for investigation and correct the cause.
 2. Quiesce writers for handover. Rebuild or realign the isolated target externally, including changes made while the target was disconnected. Stop external synchronization at the agreed boundary.
@@ -233,7 +281,7 @@ An unresolved discrepancy, failed correction, exhausted retry, uncertain mutatio
 - Every five seconds while active, `[MIRROR]` reports `seq`, `checkpoint`, `pending`, `unflushed`, retained bytes and the last verification lag. `matched` means first-pass agreement, `recovered` means agreement on recheck and `repaired` means a correction verified against the primary reply. The original mismatch remains counted in `different` or `suspect`. `drift` flags persistent differences on observed full-document point reads. Check `gap`, `stop`, `skipped`, `dropped`, `failed` and `uncertain` separately. Outcome counters restart with the process.
 - The adapter oplog covers captured traffic only. There is no MongoDB oplog tailing, full-database consistency scan, automatic data replacement, atomic cross-cluster commit or promotion of the shadow. Concurrent reads can observe different snapshots. A match does not prove an application driver can connect directly to 8.0.
 
-See [historical four-version acceptance results](e2e/MIRROR.md). To repeat the disposable standalone matrix, run the following command on Unix with Docker.
+The [multi-target tests](network/targets_test.go) use simulated loopback servers for both primary modes, multiple mirrors, stopped-target fallback and cursor ownership. Live multi-target deployments have not been validated. See [historical four-version acceptance results](e2e/MIRROR.md). To repeat the disposable standalone matrix, run the following command on Unix with Docker.
 
 ```sh
 go test -tags=e2e -race -count=1 -timeout=10m -v -run '^TestMirror(Matrix|Restart)$' ./network

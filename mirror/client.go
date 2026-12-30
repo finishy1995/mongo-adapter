@@ -24,12 +24,22 @@ type executeFunc func(ctx context.Context, cmd protocol.MirrorCommand) (reply bs
 // own session, wire version, authentication and topology. Do not ping here:
 // the primary must be usable while the target is offline.
 func Connect(uri string, cfg Config) (*Verifier, error) {
+	v, err := prepareTarget(uri, cfg)
+	if err != nil {
+		return nil, err
+	}
+	v.start(v.execute, v.disconnect)
+	return v, nil
+}
+
+// Delay dispatch of recovered writes until every configured journal and
+// driver has been initialized successfully.
+func prepareTarget(uri string, cfg Config) (*Verifier, error) {
 	v, err := openVerifier(cfg, uri)
 	if err != nil {
 		return nil, err
 	}
 	if v.halted() {
-		v.start(nil, nil)
 		return v, nil
 	}
 	monitor := &event.CommandMonitor{Started: func(ctx context.Context, _ *event.CommandStartedEvent) {
@@ -49,11 +59,11 @@ func Connect(uri string, cfg Config) (*Verifier, error) {
 	client, err := mongo.Connect(opts)
 	if err != nil {
 		v.closeLog()
-		return nil, errors.New("cannot initialize mirror client, check -mirror-uri")
+		return nil, errors.New("cannot initialize mirror client, check target uri or -mirror-uri")
 	}
 	v.ping = func(ctx context.Context) error { return client.Ping(ctx, nil) }
 	v.reads.client = client
-	v.start(executor(client), client.Disconnect)
+	v.execute, v.disconnect = executor(client), client.Disconnect
 	return v, nil
 }
 

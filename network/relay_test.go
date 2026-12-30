@@ -22,10 +22,11 @@ import (
 
 type testRelay struct {
 	*Relay
-	eng   gnet.Engine
-	addr  string
-	err   error
-	ready chan struct{}
+	Mirror *mirror.Verifier
+	eng    gnet.Engine
+	addr   string
+	err    error
+	ready  chan struct{}
 }
 
 func (r *testRelay) OnBoot(eng gnet.Engine) gnet.Action {
@@ -64,8 +65,21 @@ func startConfiguredRelay(t *testing.T, relay *Relay, target string, cfg mirror.
 		t.Fatal(err)
 	}
 	t.Cleanup(v.Close)
-	relay.Mirror = v
+	router, err := mirror.NewRouter(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	relay.Mirrors = router
+	return startRoutedRelay(t, relay)
+}
+
+func startRoutedRelay(t *testing.T, relay *Relay) *testRelay {
+	t.Helper()
+	targets := relay.Mirrors.Targets()
 	r := &testRelay{Relay: relay, ready: make(chan struct{})}
+	if len(targets) > 0 {
+		r.Mirror = targets[0]
+	}
 	done := make(chan error, 1)
 	go func() { done <- gnet.Run(r, "tcp4://127.0.0.1:0", gnet.WithNumEventLoop(1)) }()
 	select {
@@ -233,9 +247,10 @@ func TestRelaySendsBeforeCapture(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer v.Close()
-			r := &Relay{Mirror: v}
+			router, _ := mirror.NewRouter(v)
+			r := &Relay{Mirrors: router}
 			client, primary := &closingConn{}, &closingConn{}
-			p := &pair{client: client, primary: primary, stream: v.NewStream(nil), cancel: func() {}}
+			p := &pair{client: client, primary: primary, streams: r.Mirrors.NewStreams(nil), cancel: func() {}}
 			client.ctx, primary.ctx = p, p
 			primary.write = func(data []byte) (int, error) {
 				if st := v.Stats(); st.Sequence != 0 || st.Unflushed != 0 {
@@ -302,9 +317,10 @@ func (*benchConn) EventLoop() gnet.EventLoop { return nil }
 // Exercise both directions of an established, idle pair. Control messages
 // should not need a trip through the asynchronous log writer.
 func BenchmarkRelayPing(b *testing.B) {
-	r := &Relay{Mirror: &mirror.Verifier{}}
+	router, _ := mirror.NewRouter(&mirror.Verifier{})
+	r := &Relay{Mirrors: router}
 	client, primary := &benchConn{}, &benchConn{}
-	p := &pair{client: client, primary: primary, stream: r.Mirror.NewStream(nil)}
+	p := &pair{client: client, primary: primary, streams: r.Mirrors.NewStreams(nil)}
 	client.ctx, primary.ctx = p, p
 	request := ping(b, 11)
 	reply := relayMessage(b, 21, 11, bson.D{{Key: "ok", Value: 1}})

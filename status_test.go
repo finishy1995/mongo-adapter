@@ -52,11 +52,12 @@ func TestStatusAPI(t *testing.T) {
 		}
 	}
 	stats := mirror.Stats{Pending: 2, Unflushed: 3, Sequence: 9, Checkpoint: 7, Lag: 112 * time.Millisecond, Matched: 7}
-	a.stats = func() mirror.Stats { return stats }
+	a.targets = []targetConfig{{Mode: modeForward}, {Mode: modeParse}}
+	a.mirrors = []mirrorMonitor{{stats: func() mirror.Stats { return stats }}}
 	if h := getStatus(t, a, "/health", 503); h["target_ok"] != false || h["mode"] != "mirror" || h["gap"] != false {
 		t.Fatal(h)
 	}
-	a.targetOK.Store(true)
+	a.mirrors[0].ok.Store(true)
 	stats.SyncStats = mirror.SyncStats{SyncLagMS: 1120, LastSyncMS: 17, SyncThresholdMS: 1000, SyncWarning: "target replay over 1s"}
 	getStatus(t, a, "/health", 200)
 	s := getStatus(t, a, "/status", 200)

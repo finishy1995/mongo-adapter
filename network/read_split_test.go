@@ -137,7 +137,7 @@ func TestReadSplitDistribution(t *testing.T) {
 	for _, tt := range []struct {
 		name    string
 		percent int
-	}{{"default", 0}, {"half", 50}, {"target", 100}, {"thirty_seventy", 70}} {
+	}{{"default", 0}, {"half", 50}, {"target", 100}, {"thirty_seventy", 70}, {"seventy_thirty", 30}} {
 		t.Run(tt.name, func(t *testing.T) {
 			a, b := newReadNode(t, 7, 11, nil), newReadNode(t, 25, 22, nil)
 			var seen atomic.Int32

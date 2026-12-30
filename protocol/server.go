@@ -39,12 +39,38 @@ func (s *Session) Close() {
 
 // Response owns its wire bytes until delivery. Hooks run on the socket loop.
 type Response struct {
-	frame []byte
-	valid bool
-	More  bool
-	hooks []Hook
-	event RequestEvent
-	start time.Time
+	frame       []byte
+	unconfirmed bool
+	valid       bool
+	More        bool
+	hooks       []Hook
+	event       RequestEvent
+	start       time.Time
+}
+
+// PrimaryReply borrows the confirmed wire reply until delivery. A missing
+// reply leaves a captured write unconfirmed, even if we send a local error.
+func (r Response) PrimaryReply() []byte {
+	if r.unconfirmed {
+		return nil
+	}
+	return r.frame
+}
+
+// RoutedReply completes a parsed client's read with the selected mirror's
+// frame. A mixed cursor kill also visits the primary, with just its own IDs.
+func (s *Server) RoutedReply(ctx context.Context, session *Session, c RoutedCommand, start time.Time, frame []byte) Response {
+	session.SetContext(nil) // a routed command also consumes legacy write status
+	if c.LegacyKill != nil {
+		primary := s.Execute(ctx, session, c.LegacyKill)
+		if c.Op == OP_KILL_CURSORS || !primary.valid {
+			return primary
+		}
+		frame = MergeKills(primary.frame, frame)
+	}
+	noReply := c.Op == OP_KILL_CURSORS
+	return Response{frame: frame, valid: noReply || len(frame) > 0, hooks: s.hooks, start: start,
+		event: RequestEvent{Command: c.Name, Success: noReply || commandSucceeded(ReplyDocument(frame, c.Legacy))}}
 }
 
 // Deliver lets a dedicated writer send the response before the event loop
@@ -117,7 +143,7 @@ func (s *Server) prepare(ctx context.Context, state connectionContext, buf []byt
 		raw, database, r.event.Command = e.driverCommand()
 	}
 	if raw != nil {
-		result = runCommand(ctx, database, r.event.Command, raw, false)
+		result, err = runCommand(ctx, database, r.event.Command, raw, false)
 	} else {
 		req, err = e.decode()
 		if err != nil {
@@ -125,8 +151,9 @@ func (s *Server) prepare(ctx context.Context, state connectionContext, buf []byt
 			return r
 		}
 		r.event.Command = req.doc[0].Key
-		result = forward(ctx, state, op, req.doc)
+		result, err = forward(ctx, state, op, req.doc)
 	}
+	r.unconfirmed = err != nil
 	log.Debugf("Request %d, opcode %d, command %s", id, op, r.event.Command)
 	if req.legacyCursor {
 		r.frame, r.More = cursorReply(state, id, req, result)

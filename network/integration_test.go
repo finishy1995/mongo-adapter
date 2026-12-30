@@ -62,7 +62,10 @@ func startLoopback(t *testing.T) string {
 
 func startLoopbackServer(t *testing.T, server *Server) string {
 	t.Helper()
-	server.address, server.protocolServer = "127.0.0.1:0", protocol.NewServer()
+	server.address = "127.0.0.1:0"
+	if server.protocolServer == nil {
+		server.protocolServer = protocol.NewServer()
+	}
 	s := &loopbackServer{
 		Server: server,
 		ready:  make(chan struct{}),

@@ -56,16 +56,17 @@ func encodeReply(doc bson.M) bson.Raw {
 }
 
 func messageHandle(message bson.D) bson.Raw {
-	return handleCommand(context.Background(), message)
+	result, _ := handleCommand(context.Background(), message)
+	return result
 }
 
-func handleCommand(ctx context.Context, message bson.D) bson.Raw {
+func handleCommand(ctx context.Context, message bson.D) (bson.Raw, error) {
 	if db == nil {
-		return encodeReply(bson.M{"ok": 0, "errmsg": "MongoDB server connection error"})
+		return encodeReply(bson.M{"ok": 0, "errmsg": "MongoDB server connection error"}), nil
 	}
 	cmd := commandDocument(message)
 	if len(cmd) == 0 || cmd[0].Key == "" {
-		return encodeReply(bson.M{"ok": 0, "errmsg": "Missing command"})
+		return encodeReply(bson.M{"ok": 0, "errmsg": "Missing command"}), nil
 	}
 
 	database := getDBFromD(message)
@@ -74,7 +75,7 @@ func handleCommand(ctx context.Context, message bson.D) bson.Raw {
 	switch name {
 	case "getnonce":
 		// Legacy compatibility only. This does not authenticate a client.
-		return encodeReply(bson.M{"nonce": getRandomString(16), "ok": 1})
+		return encodeReply(bson.M{"nonce": getRandomString(16), "ok": 1}), nil
 	case "ismaster", "isMaster", "hello":
 		handshake = true
 		database = "admin"
@@ -84,19 +85,21 @@ func handleCommand(ctx context.Context, message bson.D) bson.Raw {
 	return runCommand(ctx, database, name, cmd, handshake)
 }
 
-func runCommand(ctx context.Context, database, name string, cmd any, handshake bool) bson.Raw {
+// A driver error without server BSON has an unknown primary outcome. The
+// synthetic client error must never authorize skipping a mirrored mutation.
+func runCommand(ctx context.Context, database, name string, cmd any, handshake bool) (bson.Raw, error) {
 	// The driver also returns the original BSON on command and write errors.
 	// Preserve error codes, partial results, BSON types and nested key order.
 	result, err := targetDatabase(database).RunCommand(ctx, cmd).Raw()
 	if err != nil {
 		log.Warnf("MongoDB command %s failed: %T", name, err)
 		if len(result) == 0 {
-			return encodeReply(bson.M{"ok": 0, "errmsg": err.Error()})
+			return encodeReply(bson.M{"ok": 0, "errmsg": err.Error()}), err
 		}
-		return result
+		return result, nil
 	}
 	if !handshake {
-		return result
+		return result, nil
 	}
 
 	// Advertise only the adapter, even when the upstream is a replica set.
@@ -120,5 +123,5 @@ func runCommand(ctx context.Context, database, name string, cmd any, handshake b
 			response[key] = int32(min(n, limit))
 		}
 	}
-	return encodeReply(response)
+	return encodeReply(response), nil
 }

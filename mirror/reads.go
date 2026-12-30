@@ -28,7 +28,6 @@ type ReadStats struct {
 
 type readRouter struct {
 	client                             *mongo.Client
-	credit                             int // confined to the one relay event loop
 	legacy, target, fallback, failures atomic.Int64
 	whilePending                       atomic.Int64
 	mu                                 sync.Mutex
@@ -51,12 +50,26 @@ func initialRead(name string) bool {
 
 func (v *Verifier) SplitReads() bool { return v.cfg.TargetReadPercent != 0 }
 
-// RouteRead is called once, on the ingress loop. Weighted round robin counts
-// only eligible initial reads across all clients. Cursor traffic never redraws.
-// No SDK call, journal wait or compatibility rule runs here.
-func (v *Verifier) RouteRead(frame []byte, name string) (protocol.RoutedCommand, bool) {
-	var empty protocol.RoutedCommand
-	if !v.SplitReads() {
+// The slot encoded in a cursor ID identifies its original server without
+// searching or locking every cursor pool. It never consumes another read slot.
+type Read struct {
+	protocol.RoutedCommand
+	slot uint64
+}
+
+func (r *Router) cursorOwner(id int64) *Verifier {
+	slot := uint64(id) >> 40 & 0xff
+	if slot >= uint64(len(r.slots)) {
+		return nil
+	}
+	return r.slots[slot]
+}
+
+// RouteRead draws once per eligible initial read. No driver call or journal
+// wait runs here. A stopped target's share falls back to the primary.
+func (r *Router) RouteRead(frame []byte, name string) (Read, bool) {
+	var empty Read
+	if !r.SplitReads() || len(frame) < protocol.HeaderSize {
 		return empty, false
 	}
 	if name == "" && int32(binary.LittleEndian.Uint32(frame[12:])) == protocol.OP_KILL_CURSORS {
@@ -69,13 +82,14 @@ func (v *Verifier) RouteRead(frame []byte, name string) (protocol.RoutedCommand,
 	if !ok || c.Name != name {
 		return empty, false
 	}
-	r := &v.reads
+	var slot uint64
 	switch name {
 	case "getMore":
 		id, _ := c.BSON.Lookup(name).Int64OK()
 		if !targetID(id) {
 			return empty, false
 		}
+		slot = uint64(id) >> 40 & 0xff
 	case "killCursors":
 		if !c.SplitKills(frame, targetID) {
 			return empty, false
@@ -84,24 +98,24 @@ func (v *Verifier) RouteRead(frame []byte, name string) (protocol.RoutedCommand,
 		if !c.CanServeRead() {
 			return empty, false
 		}
-		r.credit += v.cfg.TargetReadPercent
-		if r.credit < 100 {
+		slot = (r.next.Add(1) - 1) % 100
+		v := r.slots[slot]
+		if v == nil {
 			return empty, false
 		}
-		r.credit -= 100
-		// Eventual consistency is intentional. A backlog never changes
-		// the split. A stopped window cannot catch up and is fenced.
 		if v.halted() {
-			r.fallback.Add(1)
+			v.reads.fallback.Add(1)
 			return empty, false
 		}
 		if v.applied.Load() < v.sequence.Load() {
-			r.whilePending.Add(1)
+			v.reads.whilePending.Add(1)
 		}
-		r.target.Add(1)
-		v.checker.submit(checkJob{frame: c.BSON, db: c.Database, collection: c.Collection, command: name})
+		v.reads.target.Add(1)
+		for _, target := range r.targets {
+			target.checker.submit(checkJob{frame: c.BSON, db: c.Database, collection: c.Collection, command: name})
+		}
 	}
-	return c, true
+	return Read{RoutedCommand: c, slot: slot}, true
 }
 
 func readError(code int32, message string) bson.Raw {
@@ -130,7 +144,21 @@ func readResult(raw bson.Raw) bson.Raw {
 
 // Read runs on a client worker, independently of the ordered write worker.
 // A dispatched read has exactly one destination, including server errors.
-func (v *Verifier) Read(ctx context.Context, c protocol.RoutedCommand) []byte {
+func (router *Router) Read(ctx context.Context, request Read) []byte {
+	c := request.RoutedCommand
+	if c.Name == "killCursors" {
+		ctx, cancel := context.WithTimeout(ctx, router.targets[0].cfg.Timeout)
+		defer cancel()
+		doc := router.kill(ctx, c)
+		if c.Op == protocol.OP_KILL_CURSORS {
+			return nil
+		}
+		return c.ReadReply(doc, 0)
+	}
+	if request.slot >= uint64(len(router.slots)) || router.slots[request.slot] == nil {
+		return c.ReadReply(readError(43, "cursor not found"), 0)
+	}
+	v := router.slots[request.slot]
 	ctx, cancel := context.WithTimeout(ctx, v.cfg.Timeout)
 	defer cancel()
 	r := &v.reads
@@ -138,14 +166,12 @@ func (v *Verifier) Read(ctx context.Context, c protocol.RoutedCommand) []byte {
 	var offset int32
 	var err error
 	switch {
-	case c.Name == "killCursors":
-		doc = r.kill(ctx, c)
 	case (v.halted() || r.client == nil) && c.Name == "getMore":
 		doc = readError(43, "target cursor unavailable")
 	case v.halted() || r.client == nil:
 		doc = readError(6, "target unavailable")
 	case c.Name == "find" || c.Name == "aggregate" || c.Name == "getMore":
-		doc, offset, err = r.batch(ctx, c)
+		doc, offset, err = r.batch(ctx, c, request.slot)
 	default:
 		var result bsonv2.Raw
 		result, err = r.client.Database(c.Database).RunCommand(ctx, bsonv2.Raw(c.BSON)).Raw()
@@ -164,9 +190,6 @@ func (v *Verifier) Read(ctx context.Context, c protocol.RoutedCommand) []byte {
 	}
 	if n, ok := doc.Lookup("ok").AsInt64OK(); ok && n == 0 {
 		r.failures.Add(1)
-	}
-	if c.Op == protocol.OP_KILL_CURSORS {
-		return nil
 	}
 	return c.ReadReply(doc, offset)
 }
@@ -194,7 +217,7 @@ func (r *readRouter) take(id int64, c protocol.RoutedCommand) *liveCursor {
 	return s
 }
 
-func (r *readRouter) put(id int64, s *liveCursor) int64 {
+func (r *readRouter) put(id int64, s *liveCursor, slot uint64) int64 {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if len(r.cursors) >= 256 {
@@ -206,14 +229,14 @@ func (r *readRouter) put(id int64, s *liveCursor) int64 {
 	for id == 0 || r.cursors[id] != nil {
 		var data [8]byte
 		rand.Read(data[:])
-		id = int64(binary.LittleEndian.Uint64(data[:])&0x0000ffffffffffff | 0xad70000000000000)
+		id = int64(binary.LittleEndian.Uint64(data[:])&0x000000ffffffffff | slot<<40 | 0xad70000000000000)
 	}
 	s.updated = time.Now()
 	r.cursors[id] = s
 	return id
 }
 
-func (r *readRouter) batch(ctx context.Context, c protocol.RoutedCommand) (bson.Raw, int32, error) {
+func (r *readRouter) batch(ctx context.Context, c protocol.RoutedCommand, slot uint64) (bson.Raw, int32, error) {
 	var s *liveCursor
 	var id int64
 	field := "firstBatch"
@@ -257,7 +280,7 @@ func (r *readRouter) batch(ctx context.Context, c protocol.RoutedCommand) (bson.
 	if cur.ID() == 0 {
 		id = 0
 		_ = cur.Close(ctx)
-	} else if id = r.put(id, s); id == 0 {
+	} else if id = r.put(id, s, slot); id == 0 {
 		_ = cur.Close(ctx)
 		return readError(89, "target cursor capacity exceeded"), 0, nil
 	}
@@ -265,10 +288,13 @@ func (r *readRouter) batch(ctx context.Context, c protocol.RoutedCommand) (bson.
 	return b, offset, err
 }
 
-func (r *readRouter) kill(ctx context.Context, c protocol.RoutedCommand) bson.Raw {
+func (r *Router) kill(ctx context.Context, c protocol.RoutedCommand) bson.Raw {
 	killed, missing, alive := []int64{}, []int64{}, []int64{}
 	for _, id := range c.KillIDs {
-		s := r.take(id, c)
+		var s *liveCursor
+		if owner := r.cursorOwner(id); owner != nil {
+			s = owner.reads.take(id, c)
+		}
 		if s == nil {
 			missing = append(missing, id)
 		} else if s.cursor.Close(ctx) != nil {

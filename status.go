@@ -1,12 +1,14 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -22,14 +24,27 @@ import (
 )
 
 type statusAPI struct {
-	started             time.Time
-	metrics             *plugins.Metrics
-	stats               func() mirror.Stats
-	findings            func() []mirror.Finding
-	capacity            int
-	maxBytes            int64
-	primaryOK, targetOK atomic.Bool
-	stopping            <-chan struct{}
+	started   time.Time
+	metrics   *plugins.Metrics
+	targets   []targetConfig
+	mirrors   []mirrorMonitor
+	capacity  int
+	maxBytes  int64
+	primaryOK atomic.Bool
+	stopping  <-chan struct{}
+}
+
+type mirrorMonitor struct {
+	ok       atomic.Bool
+	stats    func() mirror.Stats
+	findings func() []mirror.Finding
+}
+
+type targetStatus struct {
+	targetConfig
+	Primary bool          `json:"primary"`
+	OK      bool          `json:"ok"`
+	Mirror  *mirrorStatus `json:"mirror,omitempty"`
 }
 
 type health struct {
@@ -52,10 +67,11 @@ type status struct {
 	Uptime  int64           `json:"uptime_seconds"`
 	Traffic plugins.Traffic `json:"traffic"`
 	Mirror  *mirrorStatus   `json:"mirror,omitempty"`
+	Targets []targetStatus  `json:"targets"`
 }
 
 func (a *statusAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path != "/health" && r.URL.Path != "/status" && !(r.URL.Path == "/compatibility" && a.findings != nil) {
+	if r.URL.Path != "/health" && r.URL.Path != "/status" && !(r.URL.Path == "/compatibility" && len(a.mirrors) > 0) {
 		http.NotFound(w, r)
 		return
 	}
@@ -67,12 +83,28 @@ func (a *statusAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s := status{Uptime: int64(time.Since(a.started).Seconds())}
 	s.Mode, s.PrimaryOK = "translation", a.primaryOK.Load()
 	s.Healthy = s.PrimaryOK
-	if a.stats != nil {
-		st := a.stats()
-		ok := a.targetOK.Load() && !st.Gap
-		s.Mode, s.TargetOK, s.Gap = "mirror", &ok, st.Gap
-		s.Healthy = s.Healthy && ok
-		s.Mirror = &mirrorStatus{Stats: st, Capacity: a.capacity, MaxBytes: a.maxBytes, LagMS: st.Lag.Milliseconds()}
+	if len(a.targets) > 0 {
+		if a.targets[0].Mode == modeForward {
+			s.Mode = "forward"
+		}
+		s.Targets = append(s.Targets, targetStatus{targetConfig: a.targets[0], Primary: true, OK: s.PrimaryOK})
+	}
+	if len(a.mirrors) > 0 {
+		allOK := true
+		for i := range a.mirrors {
+			m := &a.mirrors[i]
+			st := m.stats()
+			ok := m.ok.Load() && !st.Gap
+			s.Gap = s.Gap || st.Gap
+			allOK = allOK && ok
+			detail := &mirrorStatus{Stats: st, Capacity: a.capacity, MaxBytes: a.maxBytes, LagMS: st.Lag.Milliseconds()}
+			s.Targets = append(s.Targets, targetStatus{targetConfig: a.targets[i+1], OK: ok, Mirror: detail})
+			if len(a.mirrors) == 1 {
+				s.Mirror = detail // preserve the existing two-node API
+			}
+		}
+		s.Mode, s.TargetOK = "mirror", &allOK
+		s.Healthy = s.Healthy && allOK
 	}
 	select {
 	case <-a.stopping:
@@ -94,6 +126,26 @@ func (a *statusAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	s.Traffic = a.metrics.Snapshot()
 	_ = json.NewEncoder(w).Encode(s)
+}
+
+// Keep the historical flat response for one mirror. With multiple
+// checkers the target index refers to the resolved order in /status.
+func (a *statusAPI) findings() any {
+	if len(a.mirrors) == 1 {
+		return a.mirrors[0].findings()
+	}
+	type finding struct {
+		mirror.Finding
+		Target int `json:"target"`
+	}
+	out := []finding{}
+	for i := range a.mirrors {
+		for _, entry := range a.mirrors[i].findings() {
+			out = append(out, finding{entry, i + 1})
+		}
+	}
+	slices.SortStableFunc(out, func(x, y finding) int { return cmp.Compare(y.Count, x.Count) })
+	return out
 }
 
 // HTTP polling never creates a database operation. Probe each side independently
@@ -118,7 +170,7 @@ func probe(ctx context.Context, ready <-chan struct{}, ping func(context.Context
 	}
 }
 
-func startHTTP(parent context.Context, cfg config, v *mirror.Verifier, rs *network.ReplicaSet, ready <-chan struct{}) (func(), error) {
+func startHTTP(parent context.Context, cfg config, router *mirror.Router, rs *network.ReplicaSet, ready <-chan struct{}) (func(), error) {
 	ln, err := net.Listen("tcp", cfg.httpListen)
 	if err != nil {
 		return nil, fmt.Errorf("bind -http-listen: %w", err)
@@ -126,16 +178,13 @@ func startHTTP(parent context.Context, cfg config, v *mirror.Verifier, rs *netwo
 	a := &statusAPI{
 		started: time.Now(), metrics: cfg.metrics, stopping: parent.Done(),
 		capacity: cfg.mirror.Capacity, maxBytes: cfg.mirror.MaxBytes,
+		targets: cfg.targets, mirrors: make([]mirrorMonitor, len(router.Targets())),
 	}
 	primaryPing := protocol.Ping
 	var primary *mongo.Client
-	if v != nil {
-		a.stats = v.Stats
-		a.findings = v.Findings
-	}
 	if rs != nil {
 		primaryPing = rs.Ping
-	} else if v != nil {
+	} else if cfg.primary != "" {
 		// The raw relay has no shared driver pool. Use a direct, ping-only
 		// client for monitoring without involving any application socket.
 		primary, err = mongo.Connect(parent, options.Client().SetHosts([]string{cfg.primary}).SetDirect(true))
@@ -148,8 +197,10 @@ func startHTTP(parent context.Context, cfg config, v *mirror.Verifier, rs *netwo
 	ctx, cancel := context.WithCancel(parent)
 	var workers sync.WaitGroup
 	workers.Go(func() { probe(ctx, ready, primaryPing, &a.primaryOK) })
-	if v != nil {
-		workers.Go(func() { probe(ctx, ready, v.Ping, &a.targetOK) })
+	for i, v := range router.Targets() {
+		m := &a.mirrors[i]
+		m.stats, m.findings = v.Stats, v.Findings
+		workers.Go(func() { probe(ctx, ready, v.Ping, &m.ok) })
 	}
 	server := &http.Server{Handler: a, ReadHeaderTimeout: 3 * time.Second, WriteTimeout: 5 * time.Second, IdleTimeout: 30 * time.Second}
 	log.Infof("Adapter HTTP health and status listening on %s", ln.Addr())

@@ -59,6 +59,7 @@ type checkJob struct {
 }
 
 type checker struct {
+	logLabel                                                          string
 	db                                                                *bolt.DB
 	queue                                                             chan checkJob
 	sourceWire, targetWire                                            atomic.Int32
@@ -186,7 +187,7 @@ func (c *checker) record(f Finding) {
 	c.unflushed.Add(1)
 	if !found {
 		c.entries.Add(1)
-		log.Warnf("[COMPAT] rule=%s changed_in=%s command=%s see=/compatibility", f.Rule, f.Version, f.Command)
+		log.Warnf("[COMPAT]%s rule=%s changed_in=%s command=%s see=/compatibility", c.logLabel, f.Rule, f.Version, f.Command)
 	}
 }
 
@@ -212,7 +213,7 @@ func (c *checker) flush() {
 	})
 	if err != nil {
 		c.flushErrors.Add(1)
-		log.Errorf("[COMPAT] failed to persist findings, pending=%d", c.unflushed.Load())
+		log.Errorf("[COMPAT]%s failed to persist findings, pending=%d", c.logLabel, c.unflushed.Load())
 		return
 	}
 	clear(c.dirty)

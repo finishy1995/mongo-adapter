@@ -20,6 +20,7 @@ const (
 )
 
 type Config struct {
+	logLabel          string
 	TargetReadPercent int
 	CompareReads      bool
 	Capacity          int
@@ -111,6 +112,7 @@ func openVerifier(cfg Config, target string) (*Verifier, error) {
 		_ = l.db.Close()
 		return nil, err
 	}
+	v.checker.logLabel = cfg.logLabel
 	if err := v.checker.open(l.db); err != nil {
 		_ = l.db.Close()
 		return nil, err
@@ -192,9 +194,9 @@ func (v *Verifier) waitForStop(after func()) bool {
 func (v *Verifier) persistStop() {
 	s := v.stopped.Load()
 	if err := v.log.mark(stopKey, checked(append(idKey(s.seq), s.reason...))); err != nil {
-		log.Errorf("[MIRROR] cannot persist stop marker, quarantine this oplog before restart")
+		log.Errorf("[MIRROR]%s cannot persist stop marker, quarantine this oplog before restart", v.cfg.logLabel)
 	}
-	log.Errorf("[MIRROR] seq=%d checkpoint=%d pending=%d gap=true stop=%s action=external_resync_required mirror=disconnected",
+	log.Errorf("[MIRROR]%s seq=%d checkpoint=%d pending=%d gap=true stop=%s action=external_resync_required mirror=disconnected", v.cfg.logLabel,
 		s.seq, v.checkpoint.Load(), v.pending.Load(), s.reason)
 	s.mu.Lock()
 	waiters := s.waiters
@@ -241,11 +243,11 @@ func (v *Verifier) closeLog() {
 	// failure, including a failure to write the more specific stop reason.
 	if !v.halted() && v.unflushed.Load() == 0 && v.checkpoint.Load() == v.applied.Load() {
 		if err := v.log.endCapture(v.applied.Load()); err != nil {
-			log.Errorf("[MIRROR] cannot mark clean shutdown, verification will stop on restart")
+			log.Errorf("[MIRROR]%s cannot mark clean shutdown, verification will stop on restart", v.cfg.logLabel)
 		}
 	}
 	if err := v.log.db.Close(); err != nil {
-		log.Errorf("[MIRROR] oplog close failed")
+		log.Errorf("[MIRROR]%s oplog close failed", v.cfg.logLabel)
 	}
 }
 
@@ -297,9 +299,9 @@ func (v *Verifier) Stats() Stats {
 
 func (v *Verifier) report() {
 	s := v.Stats()
-	log.Infof("[SYNC] applied=%d sync_lag_ms=%.3f last_sync_ms=%.3f max_sync_ms=%.3f slow_writes=%d warning=%q", s.Applied, s.SyncLagMS, s.LastSyncMS, s.MaxSyncMS, s.SlowWrites, s.SyncWarning)
-	log.Infof("[READ] legacy=%d target=%d fallback=%d errors=%d checked=%d risks=%d dropped=%d unflushed=%d", s.Reads.Legacy, s.Reads.Target, s.Reads.Fallback, s.Reads.Errors, s.Compatibility.Scanned, s.Compatibility.Hits, s.Compatibility.Dropped, s.Compatibility.Unflushed)
-	log.Infof("[MIRROR] seq=%d checkpoint=%d pending=%d unflushed=%d bytes=%d lag=%s matched=%d recovered=%d different=%d repaired=%d suspect=%d drift=%d skipped=%d dropped=%d failed=%d uncertain=%d retries=%d rechecks=%d gap=%t stop=%s",
+	log.Infof("[SYNC]%s applied=%d sync_lag_ms=%.3f last_sync_ms=%.3f max_sync_ms=%.3f slow_writes=%d warning=%q", v.cfg.logLabel, s.Applied, s.SyncLagMS, s.LastSyncMS, s.MaxSyncMS, s.SlowWrites, s.SyncWarning)
+	log.Infof("[READ]%s legacy=%d target=%d fallback=%d errors=%d checked=%d risks=%d dropped=%d unflushed=%d", v.cfg.logLabel, s.Reads.Legacy, s.Reads.Target, s.Reads.Fallback, s.Reads.Errors, s.Compatibility.Scanned, s.Compatibility.Hits, s.Compatibility.Dropped, s.Compatibility.Unflushed)
+	log.Infof("[MIRROR]%s seq=%d checkpoint=%d pending=%d unflushed=%d bytes=%d lag=%s matched=%d recovered=%d different=%d repaired=%d suspect=%d drift=%d skipped=%d dropped=%d failed=%d uncertain=%d retries=%d rechecks=%d gap=%t stop=%s", v.cfg.logLabel,
 		s.Sequence, s.Checkpoint, s.Pending, s.Unflushed, s.Bytes, s.Lag.Round(time.Millisecond), s.Matched, s.Recovered, s.Different, s.Repaired, s.Suspect, s.Drift,
 		s.Skipped, s.Dropped, s.Failed, s.Uncertain, s.Retries, s.Rechecks, s.Gap, s.StopReason)
 }
@@ -364,7 +366,7 @@ func (v *Verifier) process(ctx context.Context, op *operation) bool {
 	if skip != "" {
 		read, _ := protocol.MirrorRead(op.name)
 		v.skipped.Add(1)
-		log.Debugf("[MIRROR] seq=%d request=%d command=%s skipped=%s", op.seq, op.id, op.name, skip)
+		log.Debugf("[MIRROR]%s seq=%d request=%d command=%s skipped=%s", v.cfg.logLabel, op.seq, op.id, op.name, skip)
 		if skip != "source_rejected" && (!read || skip == "write_pipeline" || op.name == "aggregate" && skip == "unsupported_request") {
 			v.trip(op.seq, skip)
 			return false
@@ -436,7 +438,7 @@ func (v *Verifier) process(ctx context.Context, op *operation) bool {
 		}
 
 		code, _ := target.Lookup("code").AsInt64OK()
-		log.Warnf("[MIRROR] seq=%d request=%d command=%s difference=%s target_code=%d rechecked=%t lag=%s overlap=%t",
+		log.Warnf("[MIRROR]%s seq=%d request=%d command=%s difference=%s target_code=%d rechecked=%t lag=%s overlap=%t", v.cfg.logLabel,
 			op.seq, op.id, cmd.Name, diff, code, pass != 0, lag, op.overlap)
 		if cmd.PointRead && (diff == "result_content" || diff == "result_count") {
 			v.drift.Add(1)
@@ -451,7 +453,7 @@ func (v *Verifier) process(ctx context.Context, op *operation) bool {
 			v.trip(op.seq, "unresolved_"+diff)
 			return false
 		}
-		log.Warnf("[MIRROR] seq=%d command=%s rule=%s action=try_repair", op.seq, cmd.Name, rule)
+		log.Warnf("[MIRROR]%s seq=%d command=%s rule=%s action=try_repair", v.cfg.logLabel, op.seq, cmd.Name, rule)
 		check, uncertain, failed := v.attempt(ctx, fixed)
 		if failed {
 			return v.executionFailed(ctx, op, uncertain)
@@ -461,7 +463,7 @@ func (v *Verifier) process(ctx context.Context, op *operation) bool {
 			return false
 		}
 		v.repairs.Add(1)
-		log.Infof("[MIRROR] seq=%d command=%s rule=%s action=repaired", op.seq, cmd.Name, rule)
+		log.Infof("[MIRROR]%s seq=%d command=%s rule=%s action=repaired", v.cfg.logLabel, op.seq, cmd.Name, rule)
 		return true
 	}
 }

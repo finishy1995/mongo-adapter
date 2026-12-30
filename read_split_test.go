@@ -58,7 +58,9 @@ func TestCompatibilityHTTP(t *testing.T) {
 	if w.Code != 404 {
 		t.Fatal(w.Code)
 	}
-	a.findings = func() []mirror.Finding { return []mirror.Finding{{Rule: "projection_path_collision", Count: 3}} }
+	a.targets = []targetConfig{{Mode: modeForward}, {Mode: modeParse}}
+	a.mirrors = []mirrorMonitor{{stats: func() mirror.Stats { return mirror.Stats{} },
+		findings: func() []mirror.Finding { return []mirror.Finding{{Rule: "projection_path_collision", Count: 3}} }}}
 	w = httptest.NewRecorder()
 	a.ServeHTTP(w, req)
 	if w.Code != 200 || !bytes.Contains(w.Body.Bytes(), []byte(`"count":3`)) || w.Header().Get("Cache-Control") != "no-store" {

@@ -73,7 +73,8 @@ func (c *ExhaustCursor) frame(result bson.Raw) []byte {
 
 func (c *ExhaustCursor) nextFrame(ctx context.Context) []byte {
 	cmd := append(getMore(c.collection, c.id, c.size), bson.E{Key: "$db", Value: c.database})
-	return c.frame(handleCommand(ctx, cmd))
+	result, _ := handleCommand(ctx, cmd)
+	return c.frame(result)
 }
 
 // Next writes one more batch. A failed write must close the connection.
