@@ -56,7 +56,7 @@ Connect clients to `mongodb://127.0.0.1:37017/?directConnection=true&retryWrites
 | `read-percent` | Integer 0–100, default 0. Shares are allocated in priority order. The writer takes leftover points. |
 | `switch-delay` | Minimum wait **after** the old writer has drained, default `100ms`. Accepts Go durations from `0s` to `1h`. Zero still drains. |
 | `read-timeout` | Timeout for driver-routed reads, default `10s`. |
-| `reload-token-file` | Enables authenticated `POST /reload`. Requires a configuration file, multiple targets and an HTTP listener. Defaults to disabled. |
+| `reload-token-file` | Path to a file containing the private bearer token for `POST /reload`. Setting it enables live routing at startup. Requires a configuration file, multiple targets and an HTTP listener. Defaults to disabled. |
 | `plugins`, `loglevel` | Optional `status,tps` logging and log level (default `INFO`). |
 | `relay-idle-wake` | Optional local event-loop wake interval. Off by default, consumes additional CPU. |
 
@@ -75,7 +75,11 @@ Raw responses and commands outside the split policy keep their native cursor IDs
 ### Access and compatibility
 
 - The fixed forward route keeps the client's original authentication socket. For a replica set it rewrites discovery to the adapter and retires sockets after an election. Use an explicit reachable `expose` address. Disable compression for multi-target routing.
-- **Reloadable routes require a trusted, single-tenant application network.** The client connects directly to the adapter without credentials. A forward source must accept those plain client connections. Parsed targets use their own service accounts. Client authentication, transactions and retryable writes cannot move between deployments and are rejected on the reloadable path. Use `retryWrites=false`. The adapter translates discovery on this path so clients see a single endpoint with conservative batch limits. Test driver compatibility across both versions.
+- **Setting `reload-token-file` activates the following restrictions for the entire run**, including before the first reload. The token protects the HTTP reload endpoint only. Restrict the MongoDB listener to trusted applications that can share the same database privileges.
+  - Applications connect to the adapter without MongoDB credentials. A `parse` target can authenticate with its own service account in the upstream URI. A `forward` source that requires each application connection to authenticate cannot use live switching in this release. Keep source authentication enabled and use a compatible route.
+  - Set `retryWrites=false` on the application connection. The adapter rejects commands carrying `txnNumber`, including the first attempt of a retryable write. An independent target may lack the old writer's retry history.
+  - Explicit multi-document transactions are rejected even when no switch is underway. Disabling retryable writes does not enable transactions. Supported ordinary writes wait during cutover.
+  - The adapter translates discovery so clients see a single endpoint with conservative batch limits. Test driver compatibility across both versions.
 - A parsed read uses its configured identity independently of any source-side authentication. Restrict access to the application listener accordingly.
 - `GET /compatibility` is an advisory [rule scan](mirror/rules.go) of supported command shapes on multi-target routes. The bounded background checker conservatively checks all known version boundaries. It issues no database writes. Findings contain namespace names and counts, stay in memory and reset on restart.
 
@@ -112,6 +116,10 @@ If validation, drain, the hook or the second probe fails, the current plan stays
 The wait holds one current request per socket and uses the normal bounded socket input buffer for pipelined traffic. It provides no crash recovery. Client disconnects, application deadlines, excessive buffering, unacknowledged writes, upstream faults and topology changes can still affect requests.
 
 **100 ms cannot establish CDC consistency.** This release has no MongoShake checkpoint integration. The hook is an extension point in Go. For a strict cutover, establish and verify an external write fence and a final replication watermark, including any uncertain writes. A ping or writable-primary response proves neither authorization nor catch-up. Each adapter coordinates only its own sockets. Multiple adapter instances or other writers need a common external barrier.
+
+### TODO
+
+- [ ] Coordinate writer changes across multiple adapter instances. All instances must hold new writes and drain in-flight writes before checking the final CDC watermark. Release held writes only after a shared decision on the writer and routing generation. Prevent disconnected or restarting instances with stale configuration from writing to the previous target. Test delayed, failed and restarted instances to verify that the two targets never accept application writes concurrently.
 
 ## HTTP monitoring
 
