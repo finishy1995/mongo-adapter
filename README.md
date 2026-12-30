@@ -42,7 +42,33 @@ The single mirror worker may fall behind over a WAN. Every half second the clien
 
 To pause the workload, run `docker compose stop client1 client2`. Wait for `pending=0` and `seq=checkpoint` in `/status` before `docker compose down`. The MongoDB and adapter volumes survive normal shutdown. Use the same project name, volumes and URI on the next `docker compose up -d --wait`. Avoid `down -v` when resuming. Configuration is read at startup. To apply file changes, recreate the adapter after draining. The oplog binds the **entire** target URI including credentials to its verification window.
 
-For a disposable local test, `python3 e2e/compose_smoke.py` supplies its own temporary 8.0 container and configuration, checks both HTTP endpoints on a random loopback port, restarts the workload and compares the two databases. This stack was tested on Linux amd64 with MongoDB 4.0.28 and 8.0.38 standalones. A separate isolated test used SRV and TXT records, required TLS with a temporary trusted CA and authenticated with SCRAM-SHA-256. No live Atlas cluster or multi-day run was tested.
+For a disposable local test, `python3 e2e/compose_smoke.py` supplies its own temporary 8.0 container and configuration, checks both HTTP endpoints on a random loopback port, restarts the workload and compares the two databases. This stack was tested on Linux amd64 with MongoDB 4.0.28 and 8.0.38 standalones. A separate isolated test used SRV and TXT records, required TLS with a temporary trusted CA and authenticated with SCRAM-SHA-256.
+
+### Compare the stopped workload
+
+The [read-only comparison tool](e2e/compare-soak/main.go) uses the two targets in the Compose example. It connects directly to both databases, checks the collection lists in `mongo_adapter_soak` and streams each collection in string `_id` order. It compares raw BSON, including field order and numeric types. Each cursor fetches up to `-batch-size` documents per batch. The tool reports missing, extra and changed documents separately and exits nonzero on any difference or incomplete read. Indexes, collection options and other databases are outside this check.
+
+Stop both clients and wait for the mirror to drain as described above. Keep all writers stopped throughout the comparison. The two cursors do not share an atomic snapshot. Run from the repository root with the same Compose project and environment. The temporary container shares the adapter's network and mounts its configuration read-only.
+
+```sh
+(
+  set -eu
+  adapter=$(docker compose ps -q adapter)
+  image=$(docker inspect -f '{{.Image}}' "$adapter")
+  config=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/etc/mongo-adapter.yaml"}}{{.Source}}{{end}}{{end}}' "$adapter")
+  tmp=$(mktemp -d)
+  trap 'rm -f "$tmp/compare-soak" && rmdir "$tmp"' EXIT
+  CGO_ENABLED=0 GOOS=linux GOARCH=$(docker version -f '{{.Server.Arch}}') \
+    go build -o "$tmp/compare-soak" ./e2e/compare-soak
+  chmod 755 "$tmp/compare-soak"
+  docker run --rm --read-only --network "container:$adapter" \
+    --mount "type=bind,src=$config,dst=/etc/mongo-adapter.yaml,readonly" \
+    --mount "type=bind,src=$tmp/compare-soak,dst=/compare-soak,readonly" \
+    --entrypoint /compare-soak "$image" -batch-size 16
+)
+```
+
+One live test used two PyMongo 3.7.2 clients at 2 TPS each, MongoDB 4.0.28 and Atlas 9.0.9 with all reads on the primary. After 46,258 verified writes, the comparison read three batches on each side and matched all 46 remaining orders. This run did not test sustained higher rates or multi-day operation.
 
 ## Target configuration
 
@@ -281,7 +307,7 @@ An unresolved discrepancy, failed correction, exhausted retry, uncertain mutatio
 - Every five seconds while active, `[MIRROR]` reports `seq`, `checkpoint`, `pending`, `unflushed`, retained bytes and the last verification lag. `matched` means first-pass agreement, `recovered` means agreement on recheck and `repaired` means a correction verified against the primary reply. The original mismatch remains counted in `different` or `suspect`. `drift` flags persistent differences on observed full-document point reads. Check `gap`, `stop`, `skipped`, `dropped`, `failed` and `uncertain` separately. Outcome counters restart with the process.
 - The adapter oplog covers captured traffic only. There is no MongoDB oplog tailing, full-database consistency scan, automatic data replacement, atomic cross-cluster commit or promotion of the shadow. Concurrent reads can observe different snapshots. A match does not prove an application driver can connect directly to 8.0.
 
-The [multi-target tests](network/targets_test.go) use simulated loopback servers for both primary modes, multiple mirrors, stopped-target fallback and cursor ownership. Live multi-target deployments have not been validated. See [historical four-version acceptance results](e2e/MIRROR.md). To repeat the disposable standalone matrix, run the following command on Unix with Docker.
+The [multi-target tests](network/targets_test.go) use simulated loopback servers for both primary modes, multiple mirrors, stopped-target fallback and cursor ownership. The [live Compose test](#compare-the-stopped-workload) covered one forwarded primary and one parsed mirror. Deployments with multiple live mirrors remain unverified. See [historical four-version acceptance results](e2e/MIRROR.md). To repeat the disposable standalone matrix, run the following command on Unix with Docker.
 
 ```sh
 go test -tags=e2e -race -count=1 -timeout=10m -v -run '^TestMirror(Matrix|Restart)$' ./network
