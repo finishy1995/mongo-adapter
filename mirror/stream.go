@@ -19,28 +19,57 @@ func (v *Verifier) NewStream(hook protocol.Hook) *Stream {
 	return &Stream{v: v, hook: hook, pending: make(map[int32]*operation)}
 }
 
-// Request and Response return true when the relay must defer forwarding until
-// after fires. The caller owns immutable frames until then. The writer never
-// touches gnet buffers, and the event loop never performs disk I/O.
+// CanForward reports whether a frame has no journal, metrics or stop-fence
+// work. Check the socket's request ID even for control commands.
+func (s *Stream) CanForward(id uint32, request bool, name string) bool {
+	if request && (s.v.halted() || name != "ping" && !protocol.IsHandshake(name)) {
+		return false
+	}
+	return s.pending[int32(id)] == nil
+}
+
+// Request and Response return true when forwarding must wait for after.
 func (s *Stream) Request(frame []byte, after func()) bool {
+	name, _ := protocol.CommandName(frame)
+	_, wait := s.Capture(frame, true, name, after)
+	return wait
+}
+
+func (s *Stream) Response(frame []byte, after func()) bool {
+	_, wait := s.Capture(frame, false, "", after)
+	return wait
+}
+
+// Capture copies borrowed input into a single allocation shared with the
+// journal. Pass the result of protocol.CommandName for requests. The caller
+// may forward the returned wire bytes immediately unless wait is true.
+func (s *Stream) Capture(frame []byte, request bool, name string, after func()) (wire []byte, wait bool) {
+	e := newRecord(0, frame, !request, after)
+	if request {
+		return e.wire(), s.request(e, name)
+	}
+	return e.wire(), s.response(e)
+}
+
+func (s *Stream) request(e record, name string) bool {
+	frame := e.wire()
 	v := s.v
 	if v.halted() {
-		return v.waitForStop(after)
+		return v.waitForStop(e.after)
 	}
 	id := int32(binary.LittleEndian.Uint32(frame[4:]))
 	if s.pending[id] != nil {
 		v.trip(0, "duplicate_request_id")
-		return v.waitForStop(after)
+		return v.waitForStop(e.after)
 	}
-	name, ok := protocol.CommandName(frame)
-	if !ok {
+	if name == "" {
 		v.skipped.Add(1)
 		switch int32(binary.LittleEndian.Uint32(frame[12:])) {
 		case protocol.OP_KILL_CURSORS: // an abandoned scan expires without comparison
 		default:
 			v.trip(0, "unobservable_operation")
 		}
-		return v.waitForStop(after)
+		return v.waitForStop(e.after)
 	}
 	read, supported := protocol.MirrorRead(name)
 	if !supported {
@@ -51,17 +80,17 @@ func (s *Stream) Request(frame []byte, after func()) bool {
 		if !protocol.IsHandshake(name) && name != "ping" {
 			v.skipped.Add(1)
 		}
-		return v.waitForStop(after)
+		return v.waitForStop(e.after)
 	}
 	if v.pending.Add(1) > int64(v.cfg.Capacity) {
 		v.pending.Add(-1)
 		v.lost("oplog_capacity")
-		return v.waitForStop(after)
+		return v.waitForStop(e.after)
 	}
 	if !v.reserve(len(frame)) {
 		v.pending.Add(-1)
 		v.lost("oplog_bytes")
-		return v.waitForStop(after)
+		return v.waitForStop(e.after)
 	}
 	op := &operation{id: id, name: name, start: time.Now()}
 	op.overlap = v.writes.Load() > 0
@@ -75,12 +104,14 @@ func (s *Stream) Request(frame []byte, after func()) bool {
 	// loops. No transaction, socket operation or callback runs under this lock.
 	v.admit.Lock()
 	op.seq = v.sequence.Add(1)
-	v.records <- record{seq: op.seq, frame: frame, after: after}
+	e.seq = op.seq
+	v.records <- e
 	v.admit.Unlock()
 	return true
 }
 
-func (s *Stream) Response(frame []byte, after func()) bool {
+func (s *Stream) response(e record) bool {
+	frame := e.wire()
 	id := int32(binary.LittleEndian.Uint32(frame[8:]))
 	op := s.pending[id]
 	if op == nil {
@@ -93,9 +124,13 @@ func (s *Stream) Response(frame []byte, after func()) bool {
 	}
 	if !s.v.reserve(len(frame)) {
 		s.v.lost("oplog_bytes")
-		return s.v.waitForStop(after)
+		return s.v.waitForStop(e.after)
 	}
-	s.v.records <- record{seq: op.seq, frame: frame, reply: true, ready: time.Now(), overlap: op.overlap, after: after}
+	e.seq = op.seq
+	if op.overlap {
+		e.data[8] = 1
+	}
+	s.v.records <- e
 	return true
 }
 
@@ -116,7 +151,7 @@ func (s *Stream) Close() {
 			s.v.trip(op.seq, "unconfirmed_primary_write")
 		} else {
 			// Complete the ordering slot without manufacturing a query result.
-			s.v.records <- record{seq: op.seq, reply: true, ready: time.Now()}
+			s.v.records <- newRecord(op.seq, nil, true, nil)
 		}
 	}
 	clear(s.pending)
@@ -138,15 +173,30 @@ func (v *Verifier) lost(reason string) {
 // A notification is only a wakeup. The durable log is the sole replay queue.
 // Two slots per admitted operation cover one intent and one completion.
 func (v *Verifier) recordLoop() {
-	for e := range v.records {
-		if err := v.log.append(e); err != nil {
-			v.trip(e.seq, "oplog_commit")
-		} else if e.reply {
+	// Share a durable commit with records already waiting behind the last
+	// fsync. Never wait for a batch to fill or hold callbacks across commits.
+	batch := make([]record, 0, 64)
+	for first := range v.records {
+		batch = append(batch[:0], first)
+		size, wake := len(first.data), first.reply
+		// This is the only consumer. Buffered records remain valid on close.
+		for len(batch) < cap(batch) && size < 1<<20 && len(v.records) > 0 {
+			e := <-v.records
+			batch = append(batch, e)
+			size += len(e.data)
+			wake = wake || e.reply
+		}
+		if err := v.log.append(batch...); err != nil {
+			v.trip(first.seq, "oplog_commit")
+		} else if wake {
 			v.wake()
 		}
-		if e.after != nil && !v.waitForStop(e.after) {
-			e.after()
+		for _, e := range batch {
+			if e.after != nil && !v.waitForStop(e.after) {
+				e.after()
+			}
 		}
+		clear(batch)
 	}
 }
 

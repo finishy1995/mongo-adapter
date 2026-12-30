@@ -129,11 +129,11 @@ func TestUnconfirmedDispatchIsFencedOnRestart(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err = l.append(record{seq: 1, frame: msg(1, command("update"), false)}); err != nil {
+			if err = l.append(newRecord(1, msg(1, command("update"), false), false, nil)); err != nil {
 				t.Fatal(err)
 			}
 			if side == "target" {
-				if err = l.append(record{seq: 1, frame: msg(1, count(1), true), reply: true, ready: time.Now()}); err != nil {
+				if err = l.append(newRecord(1, msg(1, count(1), true), true, nil)); err != nil {
 					t.Fatal(err)
 				}
 				if err = l.mark(dispatchKey, idKey(1)); err != nil {
@@ -237,8 +237,8 @@ func TestRefuseDamagedOplog(t *testing.T) {
 				t.Fatal(err)
 			}
 			for _, entry := range []record{
-				{seq: 1, frame: msg(1, command("update"), false)},
-				{seq: 1, frame: msg(1, count(1), true), reply: true, ready: time.Now()},
+				newRecord(1, msg(1, command("update"), false), false, nil),
+				newRecord(1, msg(1, count(1), true), true, nil),
 			} {
 				if err := l.append(entry); err != nil {
 					t.Fatal(err)
@@ -263,5 +263,91 @@ func TestRefuseDamagedOplog(t *testing.T) {
 				t.Fatalf("damaged log opened or replaced: %v", err)
 			}
 		})
+	}
+}
+
+func TestRecordLoopGroupCommit(t *testing.T) {
+	cfg := testConfig()
+	cfg.OplogDir = t.TempDir()
+	v, err := openVerifier(cfg, "test-target")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.log.db.Close()
+	// Preload the writer to make batching deterministic. Include requests
+	// and replies across sockets, with the replies arriving in reverse.
+	reply1, reply2 := msg(1, count(1), true), msg(2, count(2), true)
+	records := []record{
+		newRecord(1, msg(1, command("count"), false), false, nil),
+		newRecord(2, msg(2, command("find"), false), false, nil),
+		newRecord(2, reply2, true, nil),
+		newRecord(1, reply1, true, nil),
+	}
+	records[2].data[8] = 1
+	var callbacks []int
+	for i, e := range records {
+		e.after = func() {
+			callbacks = append(callbacks, i)
+			// Callbacks may release their frame immediately. Even the first
+			// callback must see the entire batch committed and readable.
+			clear(e.wire())
+			if err := v.log.db.View(func(tx *bolt.Tx) error {
+				for _, bucket := range [][]byte{requestBucket, replyBucket} {
+					for seq := uint64(1); seq <= 2; seq++ {
+						if _, err := unpack(tx.Bucket(bucket).Get(idKey(seq))); err != nil {
+							return err
+						}
+					}
+				}
+				return nil
+			}); err != nil {
+				t.Error(err)
+			}
+		}
+		v.records <- e
+	}
+	close(v.records)
+	v.recordLoop()
+	if !slices.Equal(callbacks, []int{0, 1, 2, 3}) || len(v.ready) != 1 {
+		t.Fatalf("callbacks=%v wakeups=%d", callbacks, len(v.ready))
+	}
+	op, err := v.log.head(0)
+	if err != nil || op == nil || op.seq != 1 || op.name != "count" || op.overlap || !bytes.Equal(op.reply, reply1) {
+		t.Fatal("first record lost or corrupted", err)
+	}
+	if err := v.log.complete(1, nil); err != nil {
+		t.Fatal(err)
+	}
+	op, err = v.log.head(0)
+	if err != nil || op == nil || op.seq != 2 || op.name != "find" || !op.overlap || !bytes.Equal(op.reply, reply2) {
+		t.Fatal("second record lost or corrupted", err)
+	}
+}
+
+func TestFailedGroupCommitFencesEntireBatch(t *testing.T) {
+	cfg := testConfig()
+	cfg.OplogDir = t.TempDir()
+	v, err := openVerifier(cfg, "test-target")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.log.db.Close()
+	_, v.cancel = context.WithCancel(t.Context())
+	defer v.cancel()
+	called := make(chan struct{}, 2)
+	for _, seq := range []uint64{1, 3} { // a missing sequence aborts the transaction
+		v.records <- newRecord(seq, msg(1, command("count"), false), false, func() {
+			called <- struct{}{}
+			restored := &Verifier{}
+			if err := v.log.restore(restored); err != nil || restored.Stats().StopReason != "oplog_commit" || restored.Stats().Sequence != 0 {
+				t.Errorf("released partial batch or missing stop: %+v %v", restored.Stats(), err)
+			}
+		})
+	}
+	close(v.records)
+	v.recordLoop()
+	v.workers.Wait()
+	if len(called) != 2 {
+		t.Fatalf("callbacks after abort: %d", len(called))
 	}
 }

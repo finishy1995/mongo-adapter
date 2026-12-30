@@ -129,7 +129,7 @@ func TestHTTPStartup(t *testing.T) {
 	defer ln.Close()
 	cfg := config{httpListen: ln.Addr().String(), metrics: &plugins.Metrics{}, mirrorURI: "mongodb+srv://user:secret@domain.invalid"}
 	ready := make(chan struct{})
-	if stop, err := startHTTP(t.Context(), cfg, nil, ready); err == nil {
+	if stop, err := startHTTP(t.Context(), cfg, nil, nil, ready); err == nil {
 		stop()
 		t.Fatal("ignored HTTP bind conflict")
 	} else if strings.Contains(err.Error(), "secret") {
@@ -140,7 +140,7 @@ func TestHTTPStartup(t *testing.T) {
 	previous := protocol.RegisterMongoDB(mt.Client)
 	t.Cleanup(func() { protocol.RegisterMongoDB(previous) })
 	mt.AddMockResponses(mtest.CreateSuccessResponse())
-	stop, err := startHTTP(t.Context(), cfg, nil, ready)
+	stop, err := startHTTP(t.Context(), cfg, nil, nil, ready)
 	if err != nil {
 		t.Fatal(err)
 	}

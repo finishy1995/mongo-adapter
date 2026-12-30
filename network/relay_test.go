@@ -30,11 +30,12 @@ type testRelay struct {
 func (r *testRelay) OnBoot(eng gnet.Engine) gnet.Action {
 	r.eng = eng
 	r.addr, r.err = listenerAddress(eng)
+	action := r.Relay.OnBoot(eng)
 	close(r.ready)
 	if r.err != nil {
 		return gnet.Shutdown
 	}
-	return gnet.None
+	return action
 }
 
 func startRelay(t *testing.T, primary, target string) *testRelay {
@@ -44,14 +45,20 @@ func startRelay(t *testing.T, primary, target string) *testRelay {
 
 func startRelayAt(t *testing.T, primary, target, dir string) *testRelay {
 	t.Helper()
+	return startTestRelay(t, &Relay{Primary: primary}, target, dir)
+}
+
+func startTestRelay(t *testing.T, relay *Relay, target, dir string) *testRelay {
+	t.Helper()
 	v, err := mirror.Connect("mongodb://"+target+"/?directConnection=true", mirror.Config{
-		OplogDir: dir, Primary: primary, Capacity: 256, MaxBytes: 128 << 20, Timeout: 5 * time.Second, Retries: 1,
+		OplogDir: dir, Primary: relay.Primary, Capacity: 256, MaxBytes: 128 << 20, Timeout: 5 * time.Second, Retries: 1,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(v.Close)
-	r := &testRelay{Relay: &Relay{Primary: primary, Mirror: v}, ready: make(chan struct{})}
+	relay.Mirror = v
+	r := &testRelay{Relay: relay, ready: make(chan struct{})}
 	done := make(chan error, 1)
 	go func() { done <- gnet.Run(r, "tcp4://127.0.0.1:0") }()
 	select {
@@ -152,7 +159,7 @@ func listenTest(t *testing.T) *net.TCPListener {
 	return ln.(*net.TCPListener)
 }
 
-func relayMessage(t *testing.T, id, responseTo uint32, doc bson.D) []byte {
+func relayMessage(t testing.TB, id, responseTo uint32, doc bson.D) []byte {
 	t.Helper()
 	raw, err := bson.Marshal(doc)
 	if err != nil {
@@ -164,6 +171,31 @@ func relayMessage(t *testing.T, id, responseTo uint32, doc bson.D) []byte {
 	binary.LittleEndian.PutUint32(p[8:], responseTo)
 	binary.LittleEndian.PutUint32(p[12:], uint32(protocol.OP_MSG))
 	return append(p, raw...)
+}
+
+type benchConn struct{ testConn }
+
+func (*benchConn) EventLoop() gnet.EventLoop { return nil }
+
+// Exercise both directions of an established, idle pair. Control messages
+// should not need a trip through the asynchronous log writer.
+func BenchmarkRelayPing(b *testing.B) {
+	r := &Relay{Mirror: &mirror.Verifier{}}
+	client, primary := &benchConn{}, &benchConn{}
+	p := &pair{client: client, primary: primary, stream: r.Mirror.NewStream(nil)}
+	client.ctx, primary.ctx = p, p
+	request := ping(b, 11)
+	reply := relayMessage(b, 21, 11, bson.D{{Key: "ok", Value: 1}})
+	b.ReportAllocs()
+	for b.Loop() {
+		client.input, primary.input = request, reply
+		if r.OnTraffic(client) != gnet.None || r.OnTraffic(primary) != gnet.None ||
+			primary.output.Len() != len(request) || client.output.Len() != len(reply) {
+			b.Fatal("incomplete round trip")
+		}
+		client.output.Reset()
+		primary.output.Reset()
+	}
 }
 
 func sendAndCheck(t *testing.T, from, to net.Conn, data []byte) {

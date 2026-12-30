@@ -13,6 +13,7 @@ import (
 
 	"finishy1995/mongo-adapter/library/log"
 	"finishy1995/mongo-adapter/mirror"
+	"finishy1995/mongo-adapter/network"
 	"finishy1995/mongo-adapter/plugins"
 	"finishy1995/mongo-adapter/protocol"
 
@@ -112,7 +113,7 @@ func probe(ctx context.Context, ready <-chan struct{}, ping func(context.Context
 	}
 }
 
-func startHTTP(parent context.Context, cfg config, v *mirror.Verifier, ready <-chan struct{}) (func(), error) {
+func startHTTP(parent context.Context, cfg config, v *mirror.Verifier, rs *network.ReplicaSet, ready <-chan struct{}) (func(), error) {
 	ln, err := net.Listen("tcp", cfg.httpListen)
 	if err != nil {
 		return nil, fmt.Errorf("bind -http-listen: %w", err)
@@ -124,6 +125,11 @@ func startHTTP(parent context.Context, cfg config, v *mirror.Verifier, ready <-c
 	primaryPing := protocol.Ping
 	var primary *mongo.Client
 	if v != nil {
+		a.stats = v.Stats
+	}
+	if rs != nil {
+		primaryPing = rs.Ping
+	} else if v != nil {
 		// The raw relay has no shared driver pool. Use a direct, ping-only
 		// client for monitoring without involving any application socket.
 		primary, err = mongo.Connect(parent, options.Client().SetHosts([]string{cfg.primary}).SetDirect(true))
@@ -132,7 +138,6 @@ func startHTTP(parent context.Context, cfg config, v *mirror.Verifier, ready <-c
 			return nil, errors.New("cannot initialize primary health check")
 		}
 		primaryPing = func(ctx context.Context) error { return primary.Ping(ctx, nil) }
-		a.stats = v.Stats
 	}
 	ctx, cancel := context.WithCancel(parent)
 	var workers sync.WaitGroup

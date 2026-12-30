@@ -101,38 +101,66 @@ func openOplog(dir, primary, target string) (*oplog, error) {
 // An intent is committed before the primary sees the frame. Its completion
 // must be durable before the application gets the corresponding response.
 type record struct {
-	seq     uint64
-	frame   []byte
-	reply   bool
-	ready   time.Time
-	overlap bool
-	after   func()
+	seq   uint64
+	data  []byte // journal value with space for the CRC outside the wire view
+	reply bool
+	after func()
 }
 
-func (l *oplog) append(e record) error {
+const replyMetadataSize = 9 // arrival time (8) and overlap flag (1)
+
+// Own the gnet input once. The relay sees just the immutable wire bytes,
+// while the writer can append the checksum without copying a large frame.
+func newRecord(seq uint64, frame []byte, reply bool, after func()) record {
+	size := len(frame)
+	if reply {
+		size += replyMetadataSize
+	}
+	e := record{seq: seq, data: make([]byte, size, size+4), reply: reply, after: after}
+	copy(e.wire(), frame)
+	if reply {
+		binary.LittleEndian.PutUint64(e.data, uint64(time.Now().UnixNano()))
+	}
+	return e
+}
+
+func (e record) wire() []byte {
+	offset := 0
+	if e.reply {
+		offset = replyMetadataSize
+	}
+	return e.data[offset:len(e.data):len(e.data)]
+}
+
+func (l *oplog) append(batch ...record) error {
 	return l.db.Update(func(tx *bolt.Tx) error {
 		req := tx.Bucket(requestBucket)
-		key := idKey(e.seq)
-		if !e.reply {
-			n, err := req.NextSequence()
-			if err != nil {
+		var replies *bolt.Bucket
+		for _, e := range batch {
+			key := idKey(e.seq)
+			bucket := req
+			if !e.reply {
+				n, err := req.NextSequence()
+				if err != nil {
+					return err
+				}
+				if n != e.seq {
+					return errRecord
+				}
+			} else {
+				if replies == nil {
+					replies = tx.Bucket(replyBucket)
+				}
+				if req.Get(key) == nil || replies.Get(key) != nil {
+					return errRecord
+				}
+				bucket = replies
+			}
+			if err := bucket.Put(key, checked(e.data)); err != nil {
 				return err
 			}
-			if n != e.seq {
-				return errRecord
-			}
-			return req.Put(key, checked(bytes.Clone(e.frame)))
 		}
-		replies := tx.Bucket(replyBucket)
-		if req.Get(key) == nil || replies.Get(key) != nil {
-			return errRecord
-		}
-		buf := make([]byte, 9, 13+len(e.frame))
-		binary.LittleEndian.PutUint64(buf, uint64(e.ready.UnixNano()))
-		if e.overlap {
-			buf[8] = 1
-		}
-		return replies.Put(key, checked(append(buf, e.frame...)))
+		return nil
 	})
 }
 
@@ -179,10 +207,10 @@ func (l *oplog) restore(v *Verifier) error {
 				}
 			} else {
 				raw, err := unpack(reply)
-				if err != nil || len(raw) < 9 {
+				if err != nil || len(raw) < replyMetadataSize {
 					return errRecord
 				}
-				v.bytes.Add(int64(len(raw) - 9))
+				v.bytes.Add(int64(len(raw) - replyMetadataSize))
 			}
 			v.pending.Add(1)
 			v.bytes.Add(int64(len(request)))
@@ -234,12 +262,12 @@ func (l *oplog) head(restored uint64) (*operation, error) {
 		op = &operation{seq: seq, id: int32(binary.LittleEndian.Uint32(request[4:])), name: name, request: bytes.Clone(request)}
 		if reply != nil {
 			raw, err := unpack(reply)
-			if err != nil || len(raw) < 9 {
+			if err != nil || len(raw) < replyMetadataSize {
 				return errRecord
 			}
 			op.ready = time.Unix(0, int64(binary.LittleEndian.Uint64(raw)))
 			op.overlap = raw[8] != 0
-			op.reply = bytes.Clone(raw[9:])
+			op.reply = bytes.Clone(raw[replyMetadataSize:])
 		}
 		return nil
 	})

@@ -6,12 +6,8 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"net"
-	"net/url"
 	"os"
 	"os/signal"
-	"strconv"
-	"strings"
 	"syscall"
 	"time"
 
@@ -28,8 +24,9 @@ type config struct {
 	uri, listen, expose, logLevel string
 	httpListen                    string
 	metrics                       *plugins.Metrics
-	primary, mirrorURI            string
-	mirror                        mirror.Config
+	mirrorURI                     string
+	sourceConfig
+	mirror mirror.Config
 }
 
 func parseConfig(args []string, stderr io.Writer) (config, error) {
@@ -70,9 +67,23 @@ func parseConfig(args []string, stderr io.Writer) (config, error) {
 	}
 	var err error
 	if cfg.mirrorURI != "" {
-		cfg.primary, err = primaryAddress(cfg.uri, cfg.mirrorURI, cfg.listen)
+		var explicitExpose bool
+		flags.Visit(func(f *flag.Flag) {
+			if f.Name == "expose" {
+				explicitExpose = true
+			}
+		})
+		cfg.sourceConfig, err = parseSource(cfg.uri, cfg.mirrorURI, cfg.listen)
 		if err != nil {
 			return cfg, err
+		}
+		if cfg.setName != "" {
+			if !explicitExpose {
+				cfg.expose = defaultExposure(cfg.listen)
+			}
+			if err := cfg.setExposure(cfg.expose); err != nil {
+				return cfg, err
+			}
 		}
 		cfg.mirror.Primary = cfg.primary
 		if cfg.mirror.OplogDir == "" || cfg.mirror.Capacity < 1 || cfg.mirror.Capacity > 1000000 || cfg.mirror.MaxBytes < 1 ||
@@ -113,60 +124,6 @@ func applyFile(flags *flag.FlagSet, path string) error {
 	return nil
 }
 
-// A transparent connection has no SDK on the primary side. Reject credentials
-// and options here instead of silently ignoring a TLS or topology setting.
-func primaryAddress(uri, target, listen string) (string, error) {
-	src, err := url.Parse(uri)
-	if err != nil || src.Scheme != "mongodb" || src.Hostname() == "" || strings.Contains(src.Host, ",") ||
-		src.User != nil || (src.Path != "" && src.Path != "/") || src.Fragment != "" ||
-		(src.RawQuery != "" && src.RawQuery != "directConnection=true") {
-		return "", errors.New("mirror mode requires -uri=mongodb://host:port with one plain TCP endpoint, clients authenticate directly")
-	}
-	port := src.Port()
-	if port == "" {
-		port = "27017"
-	}
-	n, err := strconv.Atoi(port)
-	if err != nil || n <= 0 || n > 65535 {
-		return "", errors.New("invalid primary port")
-	}
-	listenerHost, listenerPort, err := net.SplitHostPort(listen)
-	if err != nil {
-		return "", errors.New("invalid -listen address")
-	}
-	conflict := func(host, p string) bool {
-		wildcard := listenerHost == "" || net.ParseIP(listenerHost).IsUnspecified()
-		return listenerPort == p && (sameHost(listenerHost, host) || wildcard && isLoopback(host))
-	}
-	if conflict(src.Hostname(), port) {
-		return "", errors.New("primary must not point at the adapter listener")
-	}
-	dst, err := url.Parse(target)
-	if err != nil || dst.Hostname() == "" || (dst.Scheme != "mongodb" && dst.Scheme != "mongodb+srv") {
-		return "", errors.New("invalid -mirror-uri")
-	}
-	for _, host := range strings.Split(dst.Host, ",") {
-		u := url.URL{Host: host}
-		p := u.Port()
-		if p == "" {
-			p = "27017"
-		}
-		if conflict(u.Hostname(), p) || p == port && sameHost(src.Hostname(), u.Hostname()) {
-			return "", errors.New("primary and mirror must be separate deployments")
-		}
-	}
-	return net.JoinHostPort(src.Hostname(), port), nil
-}
-
-func sameHost(a, b string) bool {
-	return strings.EqualFold(strings.TrimSuffix(a, "."), strings.TrimSuffix(b, ".")) ||
-		(isLoopback(a) && isLoopback(b)) || net.ParseIP(a) != nil && net.ParseIP(a).Equal(net.ParseIP(b))
-}
-
-func isLoopback(host string) bool {
-	return strings.EqualFold(host, "localhost") || net.ParseIP(host).IsLoopback()
-}
-
 func serve(cfg config) error {
 	log.SetLevelWithString(cfg.logLevel)
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -180,8 +137,16 @@ func serve(cfg config) error {
 		hook = cfg.metrics.Observe
 	}
 	var v *mirror.Verifier
+	var rs *network.ReplicaSet
 	if cfg.mirrorURI != "" {
 		var err error
+		if cfg.setName != "" {
+			rs, err = network.MonitorReplicaSet(ctx, cfg.seeds, cfg.setName, cfg.allowMember)
+			if err != nil {
+				return err
+			}
+			defer rs.Close()
+		}
 		v, err = mirror.Connect(cfg.mirrorURI, cfg.mirror)
 		if err != nil {
 			return err
@@ -198,7 +163,7 @@ func serve(cfg config) error {
 	}
 	ready := make(chan struct{})
 	if cfg.httpListen != "" {
-		stop, err := startHTTP(ctx, cfg, v, ready)
+		stop, err := startHTTP(ctx, cfg, v, rs, ready)
 		if err != nil {
 			return err
 		}
@@ -206,7 +171,7 @@ func serve(cfg config) error {
 	}
 	onBoot := func() { close(ready) }
 	if v != nil {
-		relay := network.Relay{Primary: cfg.primary, Mirror: v, Hook: hook}
+		relay := network.Relay{Primary: cfg.primary, ReplicaSet: rs, Expose: cfg.expose, Mirror: v, Hook: hook}
 		err := relay.ListenAndServeContext(ctx, cfg.listen, onBoot)
 		// After ingress stops, let outstanding target writes finish before
 		// cancellation would fence an ambiguous write on normal container stop.

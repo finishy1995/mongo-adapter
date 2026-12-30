@@ -92,8 +92,8 @@ func TestMirrorFlags(t *testing.T) {
 			t.Errorf("accepted or leaked credentials for argument %q", arg)
 		}
 	}
-	if host, err := primaryAddress("mongodb://source/?directConnection=true", "mongodb://shadow", "127.0.0.1:0"); err != nil || host != "source:27017" {
-		t.Fatalf("default port: %s %v", host, err)
+	if src, err := parseSource("mongodb://source/?directConnection=true", "mongodb://shadow", "127.0.0.1:0"); err != nil || src.primary != "source:27017" {
+		t.Fatalf("default port: %s %v", src.primary, err)
 	}
 }
 

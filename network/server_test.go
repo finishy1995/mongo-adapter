@@ -76,7 +76,7 @@ func (c *testConn) Discard(n int) (int, error) {
 func (c *testConn) Write(p []byte) (int, error) { return c.output.Write(p) }
 func (c *testConn) RemoteAddr() net.Addr        { return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)} }
 
-func ping(t *testing.T, id uint32) []byte {
+func ping(t testing.TB, id uint32) []byte {
 	t.Helper()
 	doc, err := bson.Marshal(bson.D{{Key: "ping", Value: 1}})
 	if err != nil {

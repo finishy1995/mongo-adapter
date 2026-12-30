@@ -1,6 +1,6 @@
 # mongo-adapter
 
-A Go proxy for MongoDB command traffic. The default mode translates commands through the MongoDB Go driver. Optional [mirror mode](#mirror-mode) forwards the original wire traffic to a primary and checks a copy against an independent MongoDB deployment.
+A Go proxy for MongoDB command traffic. The default mode translates commands through the MongoDB Go driver. Optional [mirror mode](#mirror-mode) relays traffic to a single server or the [current primary of a legacy replica set](#legacy-replica-set-source) and checks a copy against an independent MongoDB deployment.
 
 ## Docker Compose soak test
 
@@ -95,7 +95,9 @@ go build -o mongo-adapter .
   -mirror-oplog=/var/lib/mongo-adapter/window-01
 ```
 
-Connect the application directly to `127.0.0.1:37017`. Each client gets a dedicated plain TCP connection to the specified primary. The primary URI accepts one host and port, no credentials, and optionally `/?directConnection=true`. The relay preserves handshakes, original request IDs, `responseTo`, ordered BSON, and errors. Only primary replies reach the client. Clients must stay on the relay because discovery can direct them to other hosts. `-expose` applies only in translation mode. The shadow uses Go Driver v2.11.0 and its own sessions.
+Each client gets a dedicated plain TCP connection. Clients authenticate directly on this socket. Omit credentials, database names and TLS options from the source URI. Only source replies reach clients. The relay preserves request IDs, `responseTo`, ordered command BSON and server errors. The shadow uses Go Driver v2.11.0 and its own sessions.
+
+For a fixed address, use one source host and port, optionally followed by `/?directConnection=true`. Connect the application to `mongodb://127.0.0.1:37017/?directConnection=true&retryWrites=false`. This mode leaves all handshakes unchanged and ignores `-expose`. Use the replica set configuration below to follow elections.
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
@@ -107,12 +109,32 @@ Connect the application directly to `127.0.0.1:37017`. Each client gets a dedica
 | `-mirror-timeout` | 10s | Per-attempt SDK timeout |
 | `-mirror-retries` | 2 | Extra attempts for read failures and writes known to have failed before dispatch |
 
+### Legacy replica set source
+
+Supply one or more seeds and the **source** set name. All member names advertised by the set must resolve from the adapter. Use a client-reachable DNS name and port for `-expose`, especially behind Docker or NAT. If omitted, the adapter uses the listener address, substituting loopback for a wildcard bind.
+
+```sh
+./mongo-adapter -listen=127.0.0.1:37017 -expose=127.0.0.1:37017 \
+  -uri='mongodb://old-a:27017,old-b:27017,old-c:27017/?replicaSet=legacy' \
+  -mirror-uri='mongodb://isolated-target:27017/?directConnection=true' \
+  -mirror-oplog=/var/lib/mongo-adapter/legacy-01
+```
+
+For a client on the same machine, use `mongodb://127.0.0.1:37017/?replicaSet=legacy&retryWrites=false&w=majority`. Give clients **only the adapter address**. Keep read preference on primary. A source URI with `replicaSet` accepts optional `directConnection=false`. Multiple seeds require the set name.
+
+- One shared Go Driver v1 monitor discovers the primary and supplies the HTTP primary probe. Application commands still use dedicated raw sockets. Discovery replies to `isMaster` and `hello` advertise the adapter as the only member, retain the set name, wire limits and authentication fields, and omit compression negotiation. Secondary routing is unavailable.
+- On loss or change of primary, the relay closes sockets bound to the old primary. The client reconnects and authenticates again. New connections have a ten-second budget for primary selection and dialing. In-flight operations can fail. The adapter never resends them to a new primary. An unanswered write stops verification under the [existing recovery rules](#when-the-target-stops).
+- Disable retryable writes, transactions and compression for verification. Prefer majority acknowledgement. The verifier cannot detect a source rollback of an already acknowledged write. If a rollback is suspected, stop the verification window and realign the target.
+- The oplog identity includes the set name and normalized seed list. Seed order and elections do not affect it. Changing the seed list, changing the set name or converting a fixed source to replica set mode requires a fresh verification window. Address checks cover configured hosts and discovered members. Operators must still exclude aliases and overlaps with SRV targets.
+
+The [loopback suite](network/replica_test.go) exercises Go Driver v1.17.4 with two simulated members advertising wire version 7 and an in-memory target. It checks discovery from a secondary, a verified insert, primary loss, reconnection, reads on both primaries and an ambiguous write. This route has no live replica set or PyMongo failover validation yet. The [standalone acceptance results](e2e/MIRROR.md) apply to fixed sources.
+
 ### Admission order and restart
 
-1. One ingress loop assigns a monotonic 64-bit `seq` to each captured operation in the order the adapter receives **complete frames** across sockets. Socket-local request IDs still identify replies. The adapter commits the request to its own bbolt oplog before forwarding it, then commits the primary response before returning it to the application.
+1. One ingress loop assigns a monotonic 64-bit `seq` to each captured operation in the order the adapter receives **complete frames** across sockets. Socket-local request IDs still identify replies. The adapter commits the request to its own bbolt oplog before forwarding it, then commits the primary response before returning it to the application. The writer groups up to 64 already queued records in one durable transaction without waiting for a batch to fill. Each frame becomes eligible for forwarding only after commit.
 2. Acknowledged CRUD writes across sockets reach the primary one at a time. Only the previous write's matching primary acknowledgement releases the next one during normal operation. Reads can overlap writes. This adds local disk latency and serializes writes, so a slow primary write can delay other writers. The application never waits for target network I/O or retries.
 3. A single target worker processes the lowest unfinished `seq`. It cannot pass an earlier missing acknowledgement. Each checkpoint atomically saves any partial primary cursor, retires the completed frames and advances `checkpoint`. Storage pages can be reused. The frame budget limits logical queued data, not the size of the database file.
-4. Restart with the **same mounted directory**, primary address and target URI. Pending acknowledged operations and cursor state survive process replacement. Completed writes stay retired. A read without a primary reply is abandoned. An unanswered write, a potentially mutating aggregate or a write interrupted between target dispatch preparation and checkpoint is treated as ambiguous. The adapter stops target replay to avoid repeating operations such as `$inc`.
+4. Restart with the **same mounted directory**, source configuration and target URI. Pending acknowledged operations and cursor state survive process replacement. Completed writes stay retired. A read without a primary reply is abandoned. An unanswered write, a potentially mutating aggregate or a write interrupted between target dispatch preparation and checkpoint is treated as ambiguous. The adapter stops target replay to avoid repeating operations such as `$inc`.
 
 The open-source process is replaceable. Its durable state lives in one exclusively owned volume. Provision the directory before use and verify the mount on every start. An empty directory starts a new sequence at 1. The default relative path depends on the working directory. The private `oplog.db` file contains **unencrypted business requests, responses and cursor data**. Protect the directory even after records are retired. Authentication exchanges are excluded and the deployment identity is stored as a digest. A different target URI, including changed credentials, fails the identity check. A locked, unreadable or invalid log prevents startup. There is no memory-only fallback.
 
@@ -140,14 +162,34 @@ An unresolved discrepancy, failed correction, exhausted retry, uncertain mutatio
 
 - Replay acknowledged `insert`, `update`, `delete`, `findAndModify`, `find`, `count`, `distinct` and selected finite read-only `aggregate` pipelines. Large document sequences are split for the SDK, preserving ordered stop behavior and original operation indexes. Compare write counts, modification counts, upsert IDs, returned values, error indexes and codes.
 - Join primary cursor batches across sockets before executing the full query on the target. The SDK manages target cursor IDs and batches independently. Compare BSON types, values, document field order and multiplicity. Compare result order for sorts containing `_id`. Skip unstable pages. A cursor interrupted by a relevant write, missing batch, kill, expiry or budget limit cannot count as a match. The worker retains up to 256 open scans, expires idle scans after five minutes and limits a collected result to 32 MiB including per-document overhead.
-- Forward other traffic unchanged to the primary. Control commands, source rejections and unsupported reads can be skipped. Unobservable frames, compressed traffic, unacknowledged mutations, recognized DDL, transaction or retryable-write mutations and write pipelines such as `$out` or `$merge` can stop replay. Disable compression and retryable writes for this standalone verification window.
+- Forward other traffic unchanged to the primary. Control commands, source rejections and unsupported reads can be skipped. Unobservable frames, compressed traffic, unacknowledged mutations, recognized DDL, transaction or retryable-write mutations and write pipelines such as `$out` or `$merge` can stop replay. Disable compression and retryable writes throughout the verification window.
 - Every five seconds while active, `[MIRROR]` reports `seq`, `checkpoint`, `pending`, retained bytes and the last verification lag. `matched` means first-pass agreement, `recovered` means agreement on recheck and `repaired` means a correction verified against the primary reply. The original mismatch remains counted in `different` or `suspect`. `drift` flags persistent differences on observed full-document point reads. Check `gap`, `stop`, `skipped`, `dropped`, `failed` and `uncertain` separately. Outcome counters restart with the process.
-- The adapter oplog covers captured traffic only. There is no MongoDB oplog tailing, full-database consistency scan, automatic data replacement, atomic cross-cluster commit or failover. Concurrent reads can observe different snapshots. A match does not prove an application driver can connect directly to 8.0.
+- The adapter oplog covers captured traffic only. There is no MongoDB oplog tailing, full-database consistency scan, automatic data replacement, atomic cross-cluster commit or promotion of the shadow. Concurrent reads can observe different snapshots. A match does not prove an application driver can connect directly to 8.0.
 
 See [four-version acceptance results](e2e/MIRROR.md). To repeat the disposable standalone matrix, run the following command on Unix with Docker.
 
 ```sh
 go test -tags=e2e -race -count=1 -timeout=10m -v -run '^TestMirror(Matrix|Restart)$' ./network
+```
+
+### Relay performance
+
+The relay and journal share one owned copy of a captured frame. When the destination is ready and no earlier frame is waiting, control traffic such as `ping` can use the input buffer directly. Both paths preserve socket order.
+
+Local microbenchmarks on macOS amd64 with Go 1.27.4 and `GOMAXPROCS=3` produced these medians against the previous implementation at `ae5e395`.
+
+| Measurement | Before | After |
+| --- | ---: | ---: |
+| In-memory relay `ping` round trip | 386 ns, 12 allocations | 110 ns, 1 allocation |
+| Journal, one request and reply at a time | 86.8 ms per pair | 87.1 ms per pair |
+| Journal, bursts of 32 requests then 32 replies | 86.9 ms per pair | 2.83 ms per pair |
+| Durable commits per pair in those bursts | 2 | 0.064 |
+
+The journal test measures total burst time divided by the number of pairs, including local bbolt syncs. A single pair still needs two commits. These tests exclude database round trips, replay checkpoints and target lag. End-to-end throughput depends on storage, concurrency and both databases.
+
+```sh
+GOMAXPROCS=3 go test ./network -run '^$' -bench '^BenchmarkRelayPing$' -benchmem -benchtime=300ms -count=5
+GOMAXPROCS=3 go test ./mirror -run '^$' -bench '^BenchmarkRecordLoop$' -benchmem -benchtime=40x -count=3
 ```
 
 ## Translation mode compatibility and tests

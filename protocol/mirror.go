@@ -55,7 +55,21 @@ func CommandName(frame []byte) (string, bool) {
 	if i <= 0 {
 		return "", false
 	}
-	return string(body[5 : 5+i]), true
+	key := body[5 : 5+i]
+	// Old clients can wrap an OP_QUERY handshake in a $query envelope.
+	// Only unwrap discovery here. The replay decoder does not unwrap CRUD.
+	if op == OP_QUERY && body[4] == byte(bson.TypeEmbeddedDocument) &&
+		(string(key) == "$query" || string(key) == "query") {
+		wrapped := body[6+i:]
+		if len(wrapped) >= 7 {
+			if n := bytes.IndexByte(wrapped[5:min(len(wrapped), 70)], 0); n > 0 {
+				if name := string(wrapped[5 : 5+n]); IsHandshake(name) {
+					return name, true
+				}
+			}
+		}
+	}
+	return string(key), true
 }
 
 // MirrorRead returns whether the command is read-only and on the allowlist.
@@ -260,7 +274,7 @@ func aggregateOrder(raw bson.Raw) (bool, string) {
 }
 
 func IsHandshake(name string) bool {
-	return strings.EqualFold(name, "ismaster") || name == "hello"
+	return strings.EqualFold(name, "ismaster") || strings.EqualFold(name, "hello")
 }
 
 // splitWrite is used only for OP_MSG document sequences. The normal driver
