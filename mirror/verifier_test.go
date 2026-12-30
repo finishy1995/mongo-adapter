@@ -58,8 +58,8 @@ func testVerifier(t *testing.T, cfg Config, exec executeFunc) *Verifier {
 	return v
 }
 
-// Emulate the relay's callback and buffer lifetime. Release each frame only
-// after the log writer has made it durable.
+// For tests of replay and retries, wait for a journal notification. The
+// socket loop always passes nil and can discard the input immediately.
 func transfer(send func([]byte, func()) bool, frame []byte) {
 	done := make(chan struct{})
 	if send(frame, func() { close(done) }) {
@@ -77,12 +77,14 @@ func TestReadRecheckBlocksLaterOpsAcrossSockets(t *testing.T) {
 	for _, recoverable := range []bool{true, false} {
 		synctest.Test(t, func(t *testing.T) {
 			var calls []string
+			var firstMismatch time.Time
 			v := testVerifier(t, testConfig(), func(ctx context.Context, cmd protocol.MirrorCommand) (bson.Raw, bool, error) {
 				calls = append(calls, cmd.Name)
 				switch len(calls) {
 				case 1:
 					time.Sleep(2500 * time.Millisecond) // measured queue lag on next read
 				case 2:
+					firstMismatch = time.Now()
 					return count(0), true, nil
 				case 3:
 					if !recoverable {
@@ -98,7 +100,13 @@ func TestReadRecheckBlocksLaterOpsAcrossSockets(t *testing.T) {
 			time.Sleep(2500 * time.Millisecond)
 			synctest.Wait()
 			submit(a, 2, command("update"), count(1))
-			time.Sleep(3500*time.Millisecond - time.Nanosecond)
+			// Collection time now contributes to measured lag. Anchor the
+			// assertion to the first mismatch and the actual recheck deadline.
+			lag := v.Stats().Lag
+			if firstMismatch.IsZero() || lag < 2400*time.Millisecond || lag > 2600*time.Millisecond {
+				t.Fatalf("unexpected recheck start or lag: %v %v", firstMismatch, lag)
+			}
+			time.Sleep(time.Until(firstMismatch.Add(lag+time.Second)) - time.Nanosecond)
 			synctest.Wait()
 			if v.Stats().Pending != 2 || v.Stats().Rechecks != 1 || v.Stats().Different != 0 {
 				t.Fatalf("premature recheck or premature verdict: %+v", v.Stats())
@@ -190,6 +198,7 @@ func TestOplogLimitsAndSkippedAuth(t *testing.T) {
 		cfg.OplogDir = t.TempDir()
 		cfg.Capacity = 2
 		cfg.MaxBytes = 200
+		cfg.FlushInterval = time.Hour
 		v := testVerifier(t, cfg, func(context.Context, protocol.MirrorCommand) (bson.Raw, bool, error) {
 			t.Error("unexpected replay")
 			return nil, false, nil
@@ -201,12 +210,15 @@ func TestOplogLimitsAndSkippedAuth(t *testing.T) {
 		if len(s.pending) != 0 || v.Stats().Bytes != 0 || v.Stats().Sequence != 0 {
 			t.Fatal("retained control or auth requests")
 		}
-		transfer(s.Request, msg(1, command("insert"), false))
-		transfer(s.Request, msg(2, command("count"), false))
+		s.Request(msg(1, command("insert"), false), nil)
+		s.Request(msg(2, command("count"), false), nil)
 		if limit == "oplog_capacity" {
-			transfer(s.Request, msg(3, command("find"), false))
+			s.Request(msg(3, command("find"), false), nil)
 		} else {
-			transfer(s.Response, msg(1, raw(bson.M{"ok": 1, "pad": make([]byte, 250)}), true))
+			s.Response(msg(1, raw(bson.M{"ok": 1, "pad": make([]byte, 250)}), true), nil)
+		}
+		if got := v.Stats(); !got.Gap || got.Unflushed != 2 || got.StopReason != limit {
+			t.Errorf("expected a stop with two buffered requests: %+v", got)
 		}
 		s.Close()
 		v.Close()

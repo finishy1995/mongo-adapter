@@ -50,33 +50,24 @@ func TestArrivalOrderAcrossStreams(t *testing.T) {
 	}
 }
 
-func TestRecoverAfterProcessExit(t *testing.T) {
+func TestCrashWithBufferedWriteStopsReplay(t *testing.T) {
 	cfg := testConfig()
+	cfg.FlushInterval = time.Hour
 	if os.Getenv("MONGO_ADAPTER_CHILD_OPLOG") == "1" && filepath.Base(os.Args[0]) == "oplog-crash-child" {
 		cfg.OplogDir = "."
-		v := testVerifier(t, cfg, func(ctx context.Context, cmd protocol.MirrorCommand) (bson.Raw, bool, error) {
-			switch cmd.Name {
-			case "count":
-				<-ctx.Done()
-			case "insert":
-				return count(1), true, nil
-			default:
-				t.Error("premature write")
-			}
-			return nil, false, ctx.Err()
-		})
+		v := testVerifier(t, cfg, nil)
 		s := v.NewStream(nil)
-		submit(s, 7, command("insert"), count(1))
-		await(t, v, func(s Stats) bool { return s.Checkpoint == 1 })
-		submit(s, 8, command("count"), count(1))
-		submit(s, 9, command("update"), count(1))
-		submit(s, 10, command("delete"), count(1))
-		// All replies have crossed the durable response barrier. Exit the
-		// process without calling Close or allowing deferred cleanup.
+		// The primary and client have received their frames. Simulate a crash
+		// before the timer or either fullness threshold can commit the batch.
+		s.Request(msg(7, command("insert"), false), nil)
+		s.Response(msg(7, count(1), true), nil)
+		if st := v.Stats(); st.Sequence != 1 || st.Unflushed != 2 {
+			t.Fatal(st)
+		}
 		os.Exit(23)
 	}
 	cfg.OplogDir = t.TempDir()
-	child := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestRecoverAfterProcessExit$")
+	child := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestCrashWithBufferedWriteStopsReplay$")
 	child.Args[0] = "oplog-crash-child"
 	child.Dir = cfg.OplogDir
 	child.Env = append(os.Environ(), "MONGO_ADAPTER_CHILD_OPLOG=1")
@@ -85,31 +76,73 @@ func TestRecoverAfterProcessExit(t *testing.T) {
 	if !errors.As(err, &status) || status.ExitCode() != 23 {
 		t.Fatalf("child: %v %s", err, out)
 	}
+	for range 2 {
+		v := testVerifier(t, cfg, nil)
+		s := v.NewStream(nil)
+		s.Request(msg(8, command("update"), false), nil)
+		s.Response(msg(8, count(1), true), nil)
+		v.Close()
+		if st := v.Stats(); st.StopReason != "unclean_shutdown" || st.Sequence != 0 || st.Checkpoint != 0 {
+			t.Fatalf("resumed a potentially incomplete journal: %+v", st)
+		}
+	}
+}
+
+func TestDrainAndRecoverAfterShutdown(t *testing.T) {
+	cfg := testConfig()
+	cfg.OplogDir = t.TempDir()
+	// The first four pairs fill one batch. Leave the rest below the next flush
+	// threshold, and verify shutdown drains them even with a long timer.
+	cfg.FlushInterval = time.Hour
+	cfg.FlushRecords = 8
+	v := testVerifier(t, cfg, func(ctx context.Context, cmd protocol.MirrorCommand) (bson.Raw, bool, error) {
+		if cmd.Name == "insert" {
+			return count(1), true, nil
+		}
+		<-ctx.Done()
+		return nil, false, ctx.Err()
+	})
+	s := v.NewStream(nil)
+	for i, name := range []string{"insert", "count", "update", "delete"} {
+		s.Request(msg(int32(i+1), command(name), false), nil)
+		s.Response(msg(int32(i+1), count(1), true), nil)
+	}
+	await(t, v, func(st Stats) bool { return st.Checkpoint == 1 })
+	s.Request(msg(5, command("insert"), false), nil)
+	s.Response(msg(5, count(1), true), nil)
+	if st := v.Stats(); st.Unflushed != 2 {
+		t.Fatalf("expected a partially filled buffer: %+v", st)
+	}
+	v.Close()
+	if st := v.Stats(); st.Unflushed != 0 || st.Gap || st.Pending != 4 {
+		t.Fatalf("incomplete drain: %+v", st)
+	}
+	cfg.FlushInterval = DefaultFlushInterval
 	var calls []string
-	v := testVerifier(t, cfg, func(_ context.Context, cmd protocol.MirrorCommand) (bson.Raw, bool, error) {
+	v = testVerifier(t, cfg, func(_ context.Context, cmd protocol.MirrorCommand) (bson.Raw, bool, error) {
 		calls = append(calls, cmd.Name)
 		return count(1), true, nil
 	})
-	await(t, v, func(s Stats) bool { return s.Checkpoint == 4 && s.Pending == 0 })
-	submit(v.NewStream(nil), 7, command("insert"), count(1))
-	got := await(t, v, func(s Stats) bool { return s.Checkpoint == 5 && s.Pending == 0 })
+	await(t, v, func(s Stats) bool { return s.Checkpoint == 5 && s.Pending == 0 })
+	submit(v.NewStream(nil), 7, command("delete"), count(1))
+	got := await(t, v, func(s Stats) bool { return s.Checkpoint == 6 && s.Pending == 0 })
 	v.Close()
-	if got.Sequence != 5 || got.Bytes != 0 || got.Gap || !slices.Equal(calls, []string{"count", "update", "delete", "insert"}) {
+	if got.Sequence != 6 || got.Bytes != 0 || got.Gap || !slices.Equal(calls, []string{"count", "update", "delete", "insert", "delete"}) {
 		t.Fatalf("lost, repeated or reordered operations: %v %+v", calls, got)
 	}
 }
 
-func TestStopBeforeUnloggedMutation(t *testing.T) {
+func TestStopObserverAndRestart(t *testing.T) {
 	cfg := testConfig()
 	cfg.OplogDir = t.TempDir()
 	v := testVerifier(t, cfg, nil)
 	s := v.NewStream(nil)
-	// The callback releases the frame to the primary. The stop marker
-	// must already be durable even without an orderly verifier shutdown.
+	// An explicit observer, separate from the relay, can still wait for
+	// a stop marker to become durable before inspecting it.
 	transfer(s.Request, msg(3, command("drop"), false))
 	restored := &Verifier{}
 	if err := v.log.restore(restored); err != nil || restored.Stats().StopReason != "unsupported_mutation" {
-		t.Errorf("stop missing at forward time: %v %+v", err, restored.Stats())
+		t.Errorf("stop missing at notification time: %v %+v", err, restored.Stats())
 	}
 	v.Close()
 	v = testVerifier(t, cfg, nil)
@@ -304,9 +337,9 @@ func TestRecordLoopGroupCommit(t *testing.T) {
 				t.Error(err)
 			}
 		}
-		v.records <- e
+		v.enqueue(e)
 	}
-	close(v.records)
+	v.FinishCapture()
 	v.recordLoop()
 	if !slices.Equal(callbacks, []int{0, 1, 2, 3}) || len(v.ready) != 1 {
 		t.Fatalf("callbacks=%v wakeups=%d", callbacks, len(v.ready))
@@ -336,15 +369,15 @@ func TestFailedGroupCommitFencesEntireBatch(t *testing.T) {
 	defer v.cancel()
 	called := make(chan struct{}, 2)
 	for _, seq := range []uint64{1, 3} { // a missing sequence aborts the transaction
-		v.records <- newRecord(seq, msg(1, command("count"), false), false, func() {
+		v.enqueue(newRecord(seq, msg(1, command("count"), false), false, func() {
 			called <- struct{}{}
 			restored := &Verifier{}
 			if err := v.log.restore(restored); err != nil || restored.Stats().StopReason != "oplog_commit" || restored.Stats().Sequence != 0 {
 				t.Errorf("released partial batch or missing stop: %+v %v", restored.Stats(), err)
 			}
-		})
+		}))
 	}
-	close(v.records)
+	v.FinishCapture()
 	v.recordLoop()
 	v.workers.Wait()
 	if len(called) != 2 {

@@ -13,14 +13,23 @@ import (
 	"go.mongodb.org/mongo-driver/bson"
 )
 
+const (
+	DefaultFlushInterval = 10 * time.Millisecond
+	DefaultFlushRecords  = 64
+	DefaultFlushBytes    = 1 << 20
+)
+
 type Config struct {
-	Capacity int
-	MaxBytes int64
-	Timeout  time.Duration
-	Retries  int
-	Lag      time.Duration
-	OplogDir string
-	Primary  string
+	Capacity      int
+	MaxBytes      int64
+	FlushInterval time.Duration
+	FlushRecords  int
+	FlushBytes    int64
+	Timeout       time.Duration
+	Retries       int
+	Lag           time.Duration
+	OplogDir      string
+	Primary       string
 }
 
 type stop struct {
@@ -38,9 +47,8 @@ type Verifier struct {
 	ping                               func(context.Context) error
 	disconnect                         func(context.Context) error
 	log                                *oplog
-	records                            chan record
+	buffer                             journalBuffer
 	ready                              chan struct{}
-	admit                              sync.Mutex
 	cancel                             context.CancelFunc
 	workers                            sync.WaitGroup
 	stopped                            atomic.Pointer[stop]
@@ -50,6 +58,7 @@ type Verifier struct {
 	writes, writeEpoch                 atomic.Int64
 	suspect, drift, repairs            atomic.Int64
 	pending, bytes, lag                atomic.Int64
+	unflushed                          atomic.Int64
 	matched, recovered, different      atomic.Int64
 	skipped, dropped, failed, retries  atomic.Int64
 	rechecks, uncertain, circuitBreaks atomic.Int64
@@ -66,18 +75,39 @@ type operation struct {
 }
 
 func openVerifier(cfg Config, target string) (*Verifier, error) {
-	if cfg.Capacity < 1 || cfg.Capacity > 1000000 || cfg.MaxBytes < 1 || cfg.Timeout <= 0 || cfg.Lag < 0 || cfg.Retries < 0 {
+	if cfg.FlushInterval == 0 {
+		cfg.FlushInterval = DefaultFlushInterval
+	}
+	if cfg.FlushRecords == 0 {
+		cfg.FlushRecords = DefaultFlushRecords
+	}
+	if cfg.FlushBytes == 0 {
+		cfg.FlushBytes = DefaultFlushBytes
+	}
+	if cfg.Capacity < 1 || cfg.Capacity > 1000000 || cfg.MaxBytes < 1 || cfg.Timeout <= 0 || cfg.Lag < 0 || cfg.Retries < 0 ||
+		cfg.FlushInterval < 0 || cfg.FlushRecords < 0 || cfg.FlushBytes < 0 {
 		return nil, errors.New("invalid mirror limits")
 	}
 	l, err := openOplog(cfg.OplogDir, cfg.Primary, target)
 	if err != nil {
 		return nil, err
 	}
+	cfg.FlushRecords = min(cfg.FlushRecords, 2*cfg.Capacity)
+	cfg.FlushBytes = min(cfg.FlushBytes, cfg.MaxBytes)
 	v := &Verifier{cfg: cfg, log: l, scans: make(map[cursorKey]*scan), changes: make(map[cursorKey]*scan),
-		records: make(chan record, 2*cfg.Capacity), ready: make(chan struct{}, 1)}
+		ready: make(chan struct{}, 1)}
+	v.buffer.records = make(chan record, 2*cfg.Capacity)
+	v.buffer.timer = time.NewTimer(cfg.FlushInterval)
+	v.buffer.timer.Stop()
 	if err := l.restore(v); err != nil {
 		_ = l.db.Close()
 		return nil, err
+	}
+	if !v.halted() {
+		if err := l.beginCapture(v); err != nil {
+			_ = l.db.Close()
+			return nil, err
+		}
 	}
 	return v, nil
 }
@@ -125,8 +155,8 @@ func (v *Verifier) trip(seq uint64, reason string) {
 	}
 }
 
-// During the transition to primary-only mode hold unjournalled frames until
-// the persisted fence prevents an immediate restart from reusing stale data.
+// Explicit durability observers can ask for notification of a persisted
+// stop. The relay never registers one, including on a queue overflow.
 func (v *Verifier) waitForStop(after func()) bool {
 	s := v.stopped.Load()
 	if s == nil || after == nil {
@@ -165,13 +195,36 @@ func (v *Verifier) disconnectTarget() {
 	}
 }
 
+// FinishCapture signals the writer to flush immediately after ingress has
+// stopped. Replay can keep running during a graceful shutdown.
+func (v *Verifier) FinishCapture() {
+	b := &v.buffer
+	b.mu.Lock()
+	if !b.done {
+		b.done = true
+		b.timer.Reset(0)
+	}
+	b.mu.Unlock()
+}
+
 // Close follows listener shutdown. Flush all accepted journal events. Pending
 // replay work stays in the database and is not counted as dropped.
 func (v *Verifier) Close() {
-	close(v.records)
+	v.FinishCapture()
 	v.cancel()
 	v.workers.Wait()
 	v.report()
+	v.closeLog()
+}
+
+func (v *Verifier) closeLog() {
+	// Only a complete drain may clear the crash marker. Retain it on any
+	// failure, including a failure to write the more specific stop reason.
+	if !v.halted() && v.unflushed.Load() == 0 {
+		if err := v.log.mark(captureKey, nil); err != nil {
+			log.Errorf("[MIRROR] cannot mark clean shutdown, verification will stop on restart")
+		}
+	}
 	if err := v.log.db.Close(); err != nil {
 		log.Errorf("[MIRROR] oplog close failed")
 	}
@@ -179,6 +232,7 @@ func (v *Verifier) Close() {
 
 type Stats struct {
 	Pending       int64         `json:"pending"`
+	Unflushed     int64         `json:"unflushed"`
 	Bytes         int64         `json:"bytes"`
 	Lag           time.Duration `json:"-"`
 	Sequence      uint64        `json:"seq"`
@@ -203,7 +257,7 @@ type Stats struct {
 func (v *Verifier) Stats() Stats {
 	s := Stats{
 		Sequence: v.sequence.Load(), Checkpoint: v.checkpoint.Load(),
-		Pending: v.pending.Load(), Bytes: v.bytes.Load(), Lag: time.Duration(v.lag.Load()),
+		Pending: v.pending.Load(), Unflushed: v.unflushed.Load(), Bytes: v.bytes.Load(), Lag: time.Duration(v.lag.Load()),
 		Matched: v.matched.Load(), Recovered: v.recovered.Load(), Different: v.different.Load(),
 		Suspect: v.suspect.Load(), Drift: v.drift.Load(), Repaired: v.repairs.Load(), Skipped: v.skipped.Load(),
 		Dropped: v.dropped.Load(), Failed: v.failed.Load(), Uncertain: v.uncertain.Load(),
@@ -218,8 +272,8 @@ func (v *Verifier) Stats() Stats {
 
 func (v *Verifier) report() {
 	s := v.Stats()
-	log.Infof("[MIRROR] seq=%d checkpoint=%d pending=%d bytes=%d lag=%s matched=%d recovered=%d different=%d repaired=%d suspect=%d drift=%d skipped=%d dropped=%d failed=%d uncertain=%d retries=%d rechecks=%d gap=%t stop=%s",
-		s.Sequence, s.Checkpoint, s.Pending, s.Bytes, s.Lag.Round(time.Millisecond), s.Matched, s.Recovered, s.Different, s.Repaired, s.Suspect, s.Drift,
+	log.Infof("[MIRROR] seq=%d checkpoint=%d pending=%d unflushed=%d bytes=%d lag=%s matched=%d recovered=%d different=%d repaired=%d suspect=%d drift=%d skipped=%d dropped=%d failed=%d uncertain=%d retries=%d rechecks=%d gap=%t stop=%s",
+		s.Sequence, s.Checkpoint, s.Pending, s.Unflushed, s.Bytes, s.Lag.Round(time.Millisecond), s.Matched, s.Recovered, s.Different, s.Repaired, s.Suspect, s.Drift,
 		s.Skipped, s.Dropped, s.Failed, s.Uncertain, s.Retries, s.Rechecks, s.Gap, s.StopReason)
 }
 

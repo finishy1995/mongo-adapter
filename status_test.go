@@ -51,7 +51,7 @@ func TestStatusAPI(t *testing.T) {
 			t.Fatal(s)
 		}
 	}
-	stats := mirror.Stats{Pending: 2, Sequence: 9, Checkpoint: 7, Lag: 112 * time.Millisecond, Matched: 7}
+	stats := mirror.Stats{Pending: 2, Unflushed: 3, Sequence: 9, Checkpoint: 7, Lag: 112 * time.Millisecond, Matched: 7}
 	a.stats = func() mirror.Stats { return stats }
 	if h := getStatus(t, a, "/health", 503); h["target_ok"] != false || h["mode"] != "mirror" || h["gap"] != false {
 		t.Fatal(h)
@@ -61,7 +61,7 @@ func TestStatusAPI(t *testing.T) {
 	s := getStatus(t, a, "/status", 200)
 	m := s["mirror"].(map[string]any)
 	if m["pending"] != 2.0 || m["capacity"] != 256.0 || m["max_bytes"] != 2048.0 || m["lag_ms"] != 112.0 ||
-		m["seq"] != 9.0 || m["checkpoint"] != 7.0 || m["matched"] != 7.0 {
+		m["seq"] != 9.0 || m["checkpoint"] != 7.0 || m["matched"] != 7.0 || m["unflushed"] != 3.0 {
 		t.Fatal(m)
 	}
 	stats.Gap, stats.StopReason = true, "oplog_capacity"

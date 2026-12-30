@@ -40,7 +40,7 @@ func Connect(uri string, cfg Config) (*Verifier, error) {
 	opts := options.Client().ApplyURI(uri).SetRetryReads(false).SetRetryWrites(false).SetMonitor(monitor)
 	client, err := mongo.Connect(opts)
 	if err != nil {
-		_ = v.log.db.Close()
+		v.closeLog()
 		return nil, errors.New("cannot initialize mirror client, check -mirror-uri")
 	}
 	v.ping = func(ctx context.Context) error { return client.Ping(ctx, nil) }

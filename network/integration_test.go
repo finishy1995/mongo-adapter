@@ -89,9 +89,14 @@ func startLoopback(t *testing.T) string {
 
 func startMockAdapter(t *testing.T) string {
 	t.Helper()
+	return startMockAdapterWithReplies(t, 8)
+}
+
+func startMockAdapterWithReplies(t *testing.T, replies int) string {
+	t.Helper()
 	mt := mtest.New(t, mtest.NewOptions().ClientType(mtest.Mock).ShareClient(true))
 	// Monitoring and pooled connections each handshake before sending commands.
-	for range 8 {
+	for range replies {
 		mt.AddMockResponses(mtest.CreateSuccessResponse(
 			bson.E{Key: "minWireVersion", Value: 0},
 			bson.E{Key: "maxWireVersion", Value: 21},

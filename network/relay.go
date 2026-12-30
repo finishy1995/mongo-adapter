@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"net"
 	"os"
+	"sync/atomic"
 	"time"
 
 	"finishy1995/mongo-adapter/library/log"
@@ -24,7 +25,11 @@ type Relay struct {
 	Expose     string
 	Mirror     *mirror.Verifier
 	Hook       protocol.Hook
+	IdleWake   time.Duration
 	writes     list.List // one ingress loop owns write admission across all sockets
+	clients    int
+	stopWake   chan struct{}
+	traffic    atomic.Bool
 }
 
 type pair struct {
@@ -35,7 +40,8 @@ type pair struct {
 	stopRetire      func() bool
 	hellos          map[uint32]struct{}
 	closed          bool
-	up, down        direction
+	sending         bool
+	up              direction
 	active          *delivery
 }
 
@@ -92,7 +98,7 @@ func (r *Relay) OnOpen(c gnet.Conn) ([]byte, gnet.Action) {
 			p.term = upstream.term
 			p.stopRetire = context.AfterFunc(p.term, func() { _ = c.Close() })
 		}
-		if !r.flush(p, &p.up) {
+		if !r.flush(p) {
 			return nil, gnet.Close
 		}
 		return nil, gnet.None
@@ -101,6 +107,13 @@ func (r *Relay) OnOpen(c gnet.Conn) ([]byte, gnet.Action) {
 	p := &pair{client: c, stream: r.Mirror.NewStream(r.Hook), cancel: cancel}
 	c.SetContext(p)
 	loop := c.EventLoop()
+	if r.IdleWake > 0 {
+		r.clients++
+		if r.clients == 1 {
+			r.stopWake = make(chan struct{})
+			go r.wakeIdle(loop, r.stopWake)
+		}
+	}
 	go func() {
 		defer cancel()
 		var term context.Context
@@ -132,17 +145,57 @@ func (r *Relay) OnOpen(c gnet.Conn) ([]byte, gnet.Action) {
 	return nil, gnet.None
 }
 
+// One optional ticker per relay, regardless of the number of clients. Skip
+// active intervals and allow at most one outstanding local wakeup. No data
+// goes to the database or to any client.
+func (r *Relay) wakeIdle(loop gnet.EventLoop, stop <-chan struct{}) {
+	ticker := time.NewTicker(r.IdleWake)
+	defer ticker.Stop()
+	ack := make(chan struct{}, 1)
+	wake := gnet.RunnableFunc(func(context.Context) error {
+		ack <- struct{}{}
+		return nil
+	})
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+			if r.traffic.Swap(false) {
+				continue
+			}
+			if loop.Execute(context.Background(), wake) != nil {
+				return
+			}
+		}
+		select {
+		case <-stop:
+			return
+		case <-ack:
+		}
+	}
+}
+
 func (r *Relay) OnClose(c gnet.Conn, _ error) gnet.Action {
 	p, ok := c.Context().(*pair)
 	if !ok || p.closed {
 		return gnet.None
 	}
 	p.closed = true
+	if r.IdleWake > 0 {
+		r.clients--
+		if r.clients == 0 {
+			close(r.stopWake)
+			r.stopWake = nil
+		}
+	}
 	p.cancel()
 	if p.stopRetire != nil {
 		p.stopRetire()
 	}
-	p.stream.Close()
+	if !p.sending {
+		p.stream.Close()
+	}
 	for _, d := range p.up.queue {
 		if d.write != nil {
 			r.writes.Remove(d.write)
@@ -152,7 +205,6 @@ func (r *Relay) OnClose(c gnet.Conn, _ error) gnet.Action {
 		r.writes.Remove(p.active.write)
 	}
 	p.up = direction{}
-	p.down = direction{}
 	r.advance()
 	if c == p.primary {
 		_ = p.client.Close()
@@ -162,8 +214,8 @@ func (r *Relay) OnClose(c gnet.Conn, _ error) gnet.Action {
 	return gnet.None
 }
 
-// Each direction preserves the original socket byte order around asynchronous
-// commits, including control messages interleaved with mirrored requests.
+// Only dialing and the preceding primary write can hold client frames.
+// Journal commits never gate either socket.
 type direction struct {
 	queue []*delivery
 	bytes int
@@ -171,7 +223,6 @@ type direction struct {
 
 type delivery struct {
 	data  []byte
-	ready bool
 	write *list.Element
 	id    uint32
 }
@@ -179,22 +230,20 @@ type delivery struct {
 func (r *Relay) advance() {
 	if front := r.writes.Front(); front != nil {
 		p := front.Value.(*pair)
-		if p.active == nil && !r.flush(p, &p.up) {
+		if p.active == nil && !r.flush(p) {
 			_ = p.client.Close()
 		}
 	}
 }
 
-func (r *Relay) flush(p *pair, dir *direction) bool {
-	peer := p.primary
-	if dir == &p.down {
-		peer = p.client
-	} else if p.term != nil && p.term.Err() != nil {
+func (r *Relay) flush(p *pair) bool {
+	dir, peer := &p.up, p.primary
+	if p.term != nil && p.term.Err() != nil {
 		return false
 	}
 	for !p.closed && peer != nil && len(dir.queue) > 0 {
 		d := dir.queue[0]
-		if !d.ready || d.write != nil && r.writes.Front() != d.write {
+		if d.write != nil && r.writes.Front() != d.write {
 			break
 		}
 		if n, err := peer.Write(d.data); err != nil || n != len(d.data) {
@@ -212,6 +261,9 @@ func (r *Relay) flush(p *pair, dir *direction) bool {
 }
 
 func (r *Relay) OnTraffic(c gnet.Conn) gnet.Action {
+	if r.IdleWake > 0 {
+		r.traffic.Store(true)
+	}
 	p := c.Context().(*pair)
 	if p.closed {
 		return gnet.Close
@@ -225,21 +277,38 @@ func (r *Relay) OnTraffic(c gnet.Conn) gnet.Action {
 		if frame == nil {
 			return gnet.None
 		}
-		if !r.forward(c, p, frame, fromClient) || !discardFrame(c, len(frame)) {
+		if !r.forward(p, frame, fromClient) || !discardFrame(c, len(frame)) {
 			return gnet.Close
 		}
 	}
 }
 
-func (r *Relay) forward(c gnet.Conn, p *pair, frame []byte, fromClient bool) bool {
-	dir, peer := &p.down, p.client
+// Write directly from gnet's input before doing any mirror copy, queue
+// work or reply observation. Both sockets share one event loop, so no next
+// frame can arrive here until capture finishes. On write failure gnet may
+// call OnClose synchronously. Finish recording this frame before closing
+// the stream so a known primary reply isn't mistaken for an unknown write.
+func (p *pair) send(peer gnet.Conn, frame []byte, id uint32, request bool, name string) bool {
+	p.sending = true
+	n, err := peer.Write(frame)
+	p.sending = false
+	if !p.stream.CanForward(id, request, name) {
+		p.stream.Capture(frame, request, name, nil)
+	}
+	if p.closed {
+		p.stream.Close()
+		return false
+	}
+	return err == nil && n == len(frame)
+}
+
+func (r *Relay) forward(p *pair, frame []byte, fromClient bool) bool {
 	id := binary.LittleEndian.Uint32(frame[8:])
 	var name string
 	if fromClient {
 		if p.term != nil && p.term.Err() != nil {
 			return false
 		}
-		dir, peer = &p.up, p.primary
 		id = binary.LittleEndian.Uint32(frame[4:])
 		name, _ = protocol.CommandName(frame)
 	}
@@ -249,48 +318,41 @@ func (r *Relay) forward(c gnet.Conn, p *pair, frame []byte, fromClient bool) boo
 			return false
 		}
 	}
-	ack := !fromClient && p.active != nil && p.active.id == id
-	// Write synchronously while the input is still valid. Never bypass
-	// earlier frames waiting for a dial, an acknowledgement or a commit.
-	if !ack && peer != nil && len(dir.queue) == 0 && p.stream.CanForward(id, fromClient, name) {
-		n, err := peer.Write(frame)
-		return err == nil && n == len(frame)
+	if !fromClient {
+		ok := p.send(p.client, frame, id, false, "")
+		if !p.closed && p.active != nil && p.active.id == id {
+			r.writes.Remove(p.active.write)
+			p.active = nil
+			r.advance()
+		}
+		return ok
 	}
-	if dir.bytes+len(frame) > 2*protocol.MaxMessageSize {
+
+	read, known := protocol.MirrorRead(name)
+	write := known && !read
+	queued := p.primary == nil || len(p.up.queue) != 0 || write && r.writes.Len() != 0
+	if queued && p.up.bytes+len(frame) > 2*protocol.MaxMessageSize {
 		return false
 	}
-	d := &delivery{}
-	dir.queue = append(dir.queue, d)
-	dir.bytes += len(frame)
-	loop := c.EventLoop()
-	after := func() {
-		_ = loop.Execute(context.Background(), gnet.RunnableFunc(func(context.Context) error {
-			if !p.closed {
-				d.ready = true
-				if !r.flush(p, dir) {
-					_ = p.client.Close()
-				}
-			}
-			return nil
-		}))
-	}
-	if fromClient {
-		if read, known := protocol.MirrorRead(name); known && !read {
-			// Wait for the preceding primary acknowledgement, never for
-			// target I/O. All writes use the same ingress order as the WAL.
+	if queued {
+		// Reserve this operation's place now. Share its owned copy until
+		// dialing or the preceding primary write has finished.
+		wire, _ := p.stream.Capture(frame, true, name, nil)
+		d := &delivery{id: id, data: wire}
+		if write {
 			d.write = r.writes.PushBack(p)
-			d.id = id
 		}
+		p.up.queue = append(p.up.queue, d)
+		p.up.bytes += len(frame)
+		return true
 	}
-	var wait bool
-	d.data, wait = p.stream.Capture(frame, fromClient, name, after)
-	d.ready = !wait
-	if ack {
-		r.writes.Remove(p.active.write)
-		p.active = nil
-		r.advance()
+	if !p.send(p.primary, frame, id, true, name) {
+		return false
 	}
-	return r.flush(p, dir)
+	if write {
+		p.active = &delivery{id: id, write: r.writes.PushBack(p)}
+	}
+	return true
 }
 
 // Track discovery by socket and request ID, including streamed OP_MSG replies.

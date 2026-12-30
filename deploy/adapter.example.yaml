@@ -9,5 +9,11 @@ plugins: status,tps
 loglevel: INFO
 mirror-queue: 4096
 mirror-bytes: 134217728
+# The first threshold reached triggers a background journal commit.
+mirror-flush-interval: 10ms
+mirror-flush-records: 64
+mirror-flush-bytes: 1048576
+# Optional local wakeups for idle connections. Costs CPU, sends no probes.
+# relay-idle-wake: 250us
 mirror-timeout: 10s
 mirror-retries: 2

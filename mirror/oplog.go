@@ -32,6 +32,7 @@ var (
 	identityKey   = []byte("identity-v1")
 	checkpointKey = []byte("checkpoint")
 	dispatchKey   = []byte("dispatch")
+	captureKey    = []byte("async-capture-open")
 	stopKey       = []byte("resync-required")
 	errRecord     = errors.New("invalid mirror oplog record")
 )
@@ -98,8 +99,20 @@ func openOplog(dir, primary, target string) (*oplog, error) {
 	return &oplog{db: db}, nil
 }
 
-// An intent is committed before the primary sees the frame. Its completion
-// must be durable before the application gets the corresponding response.
+// Reserve the verification window before accepting traffic. A crash can
+// leave no trace of a forwarded request, even when seq == checkpoint.
+func (l *oplog) beginCapture(v *Verifier) error {
+	return l.db.Update(func(tx *bolt.Tx) error {
+		m := tx.Bucket(metaBucket)
+		if m.Get(captureKey) != nil {
+			v.stopped.Store(&stop{seq: v.sequence.Load() + 1, reason: "unclean_shutdown"})
+			return nil
+		}
+		return m.Put(captureKey, []byte{1})
+	})
+}
+
+// Records own immutable wire data. The relay never waits for their commit.
 type record struct {
 	seq   uint64
 	data  []byte // journal value with space for the CRC outside the wire view

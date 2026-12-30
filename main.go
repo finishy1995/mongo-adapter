@@ -23,6 +23,7 @@ import (
 type config struct {
 	uri, listen, expose, logLevel string
 	httpListen                    string
+	relayIdleWake                 time.Duration
 	metrics                       *plugins.Metrics
 	mirrorURI                     string
 	sourceConfig
@@ -40,9 +41,13 @@ func parseConfig(args []string, stderr io.Writer) (config, error) {
 	flags.StringVar(&cfg.expose, "expose", "127.0.0.1:27017", "address advertised to clients")
 	flags.StringVar(&cfg.logLevel, "loglevel", "INFO", "DEBUG, INFO, WARN, ERROR")
 	flags.StringVar(&cfg.mirrorURI, "mirror-uri", "", "independent validation MongoDB URI (enables raw primary relay)")
+	flags.DurationVar(&cfg.relayIdleWake, "relay-idle-wake", 0, "local idle event loop wake interval for the raw relay (0 disables, consumes extra CPU)")
 	flags.StringVar(&cfg.mirror.OplogDir, "mirror-oplog", ".mongo-adapter", "durable oplog directory for this primary and target")
 	flags.IntVar(&cfg.mirror.Capacity, "mirror-queue", 4096, "maximum outstanding mirror operations")
 	flags.Int64Var(&cfg.mirror.MaxBytes, "mirror-bytes", 128<<20, "maximum retained mirror frame bytes")
+	flags.DurationVar(&cfg.mirror.FlushInterval, "mirror-flush-interval", mirror.DefaultFlushInterval, "maximum collection time for one asynchronous journal batch")
+	flags.IntVar(&cfg.mirror.FlushRecords, "mirror-flush-records", mirror.DefaultFlushRecords, "flush the journal after this many request or reply records")
+	flags.Int64Var(&cfg.mirror.FlushBytes, "mirror-flush-bytes", mirror.DefaultFlushBytes, "flush the journal when buffered record bytes reach this threshold")
 	flags.DurationVar(&cfg.mirror.Timeout, "mirror-timeout", 10*time.Second, "target timeout per attempt")
 	flags.DurationVar(&cfg.mirror.Lag, "mirror-lag", 0, "minimum sync lag before adding 1s for a read recheck")
 	flags.IntVar(&cfg.mirror.Retries, "mirror-retries", 2, "extra attempts for reads and writes not yet sent")
@@ -86,6 +91,12 @@ func parseConfig(args []string, stderr io.Writer) (config, error) {
 			}
 		}
 		cfg.mirror.Primary = cfg.primary
+		if cfg.relayIdleWake < 0 {
+			return cfg, errors.New("-relay-idle-wake must be non-negative")
+		}
+		if cfg.mirror.FlushInterval <= 0 || cfg.mirror.FlushRecords <= 0 || cfg.mirror.FlushBytes <= 0 {
+			return cfg, errors.New("mirror flush interval, record and byte thresholds must be positive")
+		}
 		if cfg.mirror.OplogDir == "" || cfg.mirror.Capacity < 1 || cfg.mirror.Capacity > 1000000 || cfg.mirror.MaxBytes < 1 ||
 			cfg.mirror.Lag < 0 || cfg.mirror.Lag > 24*time.Hour || cfg.mirror.Timeout <= 0 ||
 			cfg.mirror.Retries < 0 || cfg.mirror.Retries > 20 {
@@ -171,8 +182,9 @@ func serve(cfg config) error {
 	}
 	onBoot := func() { close(ready) }
 	if v != nil {
-		relay := network.Relay{Primary: cfg.primary, ReplicaSet: rs, Expose: cfg.expose, Mirror: v, Hook: hook}
+		relay := network.Relay{Primary: cfg.primary, ReplicaSet: rs, Expose: cfg.expose, Mirror: v, Hook: hook, IdleWake: cfg.relayIdleWake}
 		err := relay.ListenAndServeContext(ctx, cfg.listen, onBoot)
+		v.FinishCapture()
 		// After ingress stops, let outstanding target writes finish before
 		// cancellation would fence an ambiguous write on normal container stop.
 		if ctx.Err() != nil {

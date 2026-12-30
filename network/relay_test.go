@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"finishy1995/mongo-adapter/mirror"
@@ -50,9 +51,14 @@ func startRelayAt(t *testing.T, primary, target, dir string) *testRelay {
 
 func startTestRelay(t *testing.T, relay *Relay, target, dir string) *testRelay {
 	t.Helper()
-	v, err := mirror.Connect("mongodb://"+target+"/?directConnection=true", mirror.Config{
+	return startConfiguredRelay(t, relay, target, mirror.Config{
 		OplogDir: dir, Primary: relay.Primary, Capacity: 256, MaxBytes: 128 << 20, Timeout: 5 * time.Second, Retries: 1,
 	})
+}
+
+func startConfiguredRelay(t *testing.T, relay *Relay, target string, cfg mirror.Config) *testRelay {
+	t.Helper()
+	v, err := mirror.Connect("mongodb://"+target+"/?directConnection=true", cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -60,7 +66,7 @@ func startTestRelay(t *testing.T, relay *Relay, target, dir string) *testRelay {
 	relay.Mirror = v
 	r := &testRelay{Relay: relay, ready: make(chan struct{})}
 	done := make(chan error, 1)
-	go func() { done <- gnet.Run(r, "tcp4://127.0.0.1:0") }()
+	go func() { done <- gnet.Run(r, "tcp4://127.0.0.1:0", gnet.WithNumEventLoop(1)) }()
 	select {
 	case <-r.ready:
 		if r.err != nil {
@@ -91,7 +97,13 @@ func startTestRelay(t *testing.T, relay *Relay, target, dir string) *testRelay {
 
 func TestPrimaryAdmissionOrder(t *testing.T) {
 	ln := listenTest(t)
-	r := startRelay(t, ln.Addr().String(), listenTest(t).Addr().String())
+	addr := ln.Addr().String()
+	// The first write, its acknowledgement and the next write must all
+	// cross the relay before four records can trigger the first commit.
+	r := startConfiguredRelay(t, &Relay{Primary: addr, IdleWake: time.Millisecond}, listenTest(t).Addr().String(), mirror.Config{
+		Primary: addr, OplogDir: t.TempDir(), Capacity: 16, MaxBytes: 1 << 20,
+		Timeout: 5 * time.Second, FlushInterval: time.Hour, FlushRecords: 4,
+	})
 	deadline := time.Now().Add(5 * time.Second)
 	_ = ln.SetDeadline(deadline)
 	connect := func() (net.Conn, net.Conn) {
@@ -121,6 +133,10 @@ func TestPrimaryAdmissionOrder(t *testing.T) {
 		return relayMessage(t, 99, to, bson.D{{Key: "ok", Value: 1}, {Key: "n", Value: 1}, {Key: "nModified", Value: 1}})
 	}
 	sendAndCheck(t, a, srcA, write(1))
+	st := waitStats(t, r.Mirror, func(s mirror.Stats) bool { return s.Unflushed == 1 || s.Gap })
+	if st.Unflushed != 1 {
+		t.Fatalf("request waited for the journal: %+v", st)
+	}
 	second := write(2)
 	if n, err := b.Write(second); err != nil || n != len(second) {
 		t.Fatalf("send second write: %v", err)
@@ -143,9 +159,113 @@ func TestPrimaryAdmissionOrder(t *testing.T) {
 	if _, err := io.ReadFull(srcB, got); err != nil || !bytes.Equal(got, second) {
 		t.Fatalf("second write missing or modified: %v", err)
 	}
+	if st := r.Mirror.Stats(); st.Unflushed != 3 {
+		t.Fatalf("acknowledgement or next write waited for the journal: %+v", st)
+	}
 	sendAndCheck(t, srcB, b, ack(id))
+	waitStats(t, r.Mirror, func(s mirror.Stats) bool { return s.Unflushed == 0 })
 	if s := r.Mirror.Stats(); s.Sequence != 2 || s.Gap {
 		t.Fatalf("unexpected admission state: %+v", s)
+	}
+}
+
+type wakeLoop struct {
+	gnet.EventLoop
+	tasks chan gnet.Runnable
+}
+
+func (l wakeLoop) Execute(_ context.Context, task gnet.Runnable) error {
+	l.tasks <- task
+	return nil
+}
+
+func TestWakeOnlyIdleRelay(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		loop := wakeLoop{tasks: make(chan gnet.Runnable, 8)}
+		r := &Relay{IdleWake: 250 * time.Microsecond}
+		stop := make(chan struct{})
+		r.traffic.Store(true)
+		go r.wakeIdle(loop, stop)
+		synctest.Wait()
+		time.Sleep(r.IdleWake)
+		synctest.Wait()
+		if len(loop.tasks) != 0 {
+			t.Fatal("woke an active loop")
+		}
+		time.Sleep(5 * r.IdleWake)
+		synctest.Wait()
+		if len(loop.tasks) != 1 {
+			t.Fatalf("expected one outstanding wakeup, got %d", len(loop.tasks))
+		}
+		if err := (<-loop.tasks).Run(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(r.IdleWake)
+		synctest.Wait()
+		close(stop)
+		synctest.Wait()
+		time.Sleep(5 * r.IdleWake)
+		if len(loop.tasks) != 1 {
+			t.Fatalf("unexpected number of wakeups after acknowledgement and stop: %d", len(loop.tasks))
+		}
+	})
+}
+
+// gnet can invoke OnClose from inside Write before returning the error.
+type closingConn struct {
+	testConn
+	write func([]byte) (int, error)
+}
+
+func (c *closingConn) Write(p []byte) (int, error) { return c.write(p) }
+func (*closingConn) Close() error                  { return nil }
+
+func TestRelaySendsBeforeCapture(t *testing.T) {
+	for _, fail := range []string{"primary", "client"} {
+		t.Run(fail, func(t *testing.T) {
+			v, err := mirror.Connect("mongodb://"+startMockAdapter(t)+"/?directConnection=true", mirror.Config{
+				Primary: "test", OplogDir: t.TempDir(), Capacity: 4, MaxBytes: 1 << 20,
+				Timeout: time.Second, FlushInterval: time.Hour,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer v.Close()
+			r := &Relay{Mirror: v}
+			client, primary := &closingConn{}, &closingConn{}
+			p := &pair{client: client, primary: primary, stream: v.NewStream(nil), cancel: func() {}}
+			client.ctx, primary.ctx = p, p
+			primary.write = func(data []byte) (int, error) {
+				if st := v.Stats(); st.Sequence != 0 || st.Unflushed != 0 {
+					t.Fatalf("captured before sending request: %+v", st)
+				}
+				if fail == "primary" {
+					r.OnClose(primary, io.ErrClosedPipe)
+					return 0, io.ErrClosedPipe
+				}
+				return len(data), nil
+			}
+			client.write = func([]byte) (int, error) {
+				if st := v.Stats(); st.Sequence != 1 || st.Unflushed != 1 {
+					t.Fatalf("captured before sending reply: %+v", st)
+				}
+				r.OnClose(client, io.ErrClosedPipe)
+				return 0, io.ErrClosedPipe
+			}
+			req := relayMessage(t, 7, 0, bson.D{{Key: "insert", Value: "items"}, {Key: "$db", Value: "shop"}})
+			if r.forward(p, req, true) != (fail == "client") {
+				t.Fatal("wrong primary send result")
+			}
+			if fail == "client" && r.forward(p, relayMessage(t, 9, 7, bson.D{{Key: "ok", Value: 1}}), false) {
+				t.Fatal("accepted failed client send")
+			}
+			st := v.Stats()
+			if !p.closed || r.writes.Len() != 0 || st.Sequence != 1 ||
+				fail == "primary" && (st.StopReason != "unconfirmed_primary_write" || st.Unflushed != 1) ||
+				fail == "client" && (st.Gap || st.Unflushed != 2) {
+				t.Fatalf("lost or misclassified a synchronous close: %+v", st)
+			}
+		})
 	}
 }
 

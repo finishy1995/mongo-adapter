@@ -57,7 +57,7 @@ For a disposable local test, `python3 e2e/compose_smoke.py` supplies its own tem
 
 Probes run in the background every five seconds with a three-second timeout. A ping does not establish write permissions or data agreement. `traffic.tps`, `avg_ms` and `max_ms` describe the last complete second. Request, success, failure and successful CRUD counts accumulate for the process lifetime. Mirror mode observes captured primary commands while capture is active. HTTP snapshots work independently of log plugins.
 
-Watch `mirror.seq`, `checkpoint`, `pending`, `bytes`, `lag_ms` (last replay lag), `matched`, `different`, `failed`, `gap` and `stop`. The sequence and checkpoint survive restarts. Outcome counters start over on each process start. The primary relay can still serve traffic after mirror verification stops.
+Watch `mirror.seq` (last admitted operation), `checkpoint` (last durably retired operation), `pending` (outstanding operations including those awaiting a primary reply) and `unflushed` (request and reply records awaiting journal commit). A single operation can contribute two records. After a crash, `seq` can fall back to the last committed sequence. Also check `bytes`, `lag_ms` (last replay lag), `matched`, `different`, `failed`, `gap` and `stop`. Outcome counters start over on each process start. The primary relay can still serve traffic after mirror verification stops.
 
 ## Run in translation mode
 
@@ -102,9 +102,13 @@ For a fixed address, use one source host and port, optionally followed by `/?dir
 | Flag | Default | Meaning |
 | --- | --- | --- |
 | `-mirror-uri` | Off | Enable replay to a separate target |
+| `-relay-idle-wake` | 0s | Optional local event loop wake interval for idle clients, off by default |
 | `-mirror-oplog` | `.mongo-adapter` | Private, durable directory for a single source, target and verification window |
 | `-mirror-queue` | 4096 | Maximum outstanding operations across sockets, including requests awaiting primary replies |
 | `-mirror-bytes` | 134217728 | Budget in bytes for owned request and reply frames plus retained cursor data |
+| `-mirror-flush-interval` | 10ms | Collection time from the first record in a batch |
+| `-mirror-flush-records` | 64 | Flush when this many request or reply records are buffered |
+| `-mirror-flush-bytes` | 1048576 | Flush when buffered records reach this many bytes |
 | `-mirror-lag` | 0s | Minimum estimated lag for the second read |
 | `-mirror-timeout` | 10s | Per-attempt SDK timeout |
 | `-mirror-retries` | 2 | Extra attempts for read failures and writes known to have failed before dispatch |
@@ -131,10 +135,15 @@ The [loopback suite](network/replica_test.go) exercises Go Driver v1.17.4 with t
 
 ### Admission order and restart
 
-1. One ingress loop assigns a monotonic 64-bit `seq` to each captured operation in the order the adapter receives **complete frames** across sockets. Socket-local request IDs still identify replies. The adapter commits the request to its own bbolt oplog before forwarding it, then commits the primary response before returning it to the application. The writer groups up to 64 already queued records in one durable transaction without waiting for a batch to fill. Each frame becomes eligible for forwarding only after commit.
-2. Acknowledged CRUD writes across sockets reach the primary one at a time. Only the previous write's matching primary acknowledgement releases the next one during normal operation. Reads can overlap writes. This adds local disk latency and serializes writes, so a slow primary write can delay other writers. The application never waits for target network I/O or retries.
-3. A single target worker processes the lowest unfinished `seq`. It cannot pass an earlier missing acknowledgement. Each checkpoint atomically saves any partial primary cursor, retires the completed frames and advances `checkpoint`. Storage pages can be reused. The frame budget limits logical queued data, not the size of the database file.
-4. Restart with the **same mounted directory**, source configuration and target URI. Pending acknowledged operations and cursor state survive process replacement. Completed writes stay retired. A read without a primary reply is abandoned. An unanswered write, a potentially mutating aggregate or a write interrupted between target dispatch preparation and checkpoint is treated as ambiguous. The adapter stops target replay to avoid repeating operations such as `$inc`.
+1. One gnet event loop handles both directions across sockets. On a ready connection the relay writes the complete frame to the destination first, then copies it into bounded memory before reusing the input. Requests and replies never wait for disk or target I/O. The loop assigns a monotonic 64-bit `seq` in complete request arrival order. Replies are matched by socket and `responseTo`.
+2. Acknowledged CRUD writes across sockets reach the primary one at a time. Only the preceding write's matching primary acknowledgement releases the next one during normal operation. Reads can overlap writes. When dialing or waiting for a preceding write, the relay queues the frame in socket order and shares its owned copy with the journal.
+3. A background writer commits to bbolt when **any** flush threshold is reached. The timer starts with the first record and later arrivals never extend it. The default batch holds up to 64 records (32 complete request/reply pairs) or about 1 MiB for up to 10 ms. A frame stays whole even if it crosses the byte threshold. Reply metadata adds nine bytes. All three settings must be positive. Collection time excludes disk wait and commit time.
+4. The writer caps the batch thresholds at twice `-mirror-queue` and at `-mirror-bytes`. The overall operation and frame budgets also cover the backlog waiting for replay. Exceeding those budgets stops verification while primary traffic continues. The byte budget limits logical data, so the database file can be larger.
+5. A single target worker processes only the lowest unfinished `seq` after journal commit. Later replies cannot overtake a missing acknowledgement. Each checkpoint atomically saves partial cursor data, retires the completed frames and advances `checkpoint`.
+
+On **graceful shutdown** the writer flushes the final partial batch. Restart with the **same mounted directory**, source configuration and target URI. Pending acknowledged operations and cursor state resume in order. Completed writes stay retired. A read without a primary reply is abandoned. Unanswered writes, potentially mutating aggregates without a reply and interrupted target writes stop replay to avoid repeating mutations such as `$inc`.
+
+**A client acknowledgement can precede journal durability.** A crash can lose buffered requests or replies. The adapter records a marker before accepting traffic and clears it only after a clean drain. An unclean restart stops replay with `gap=true` and `stop=unclean_shutdown` unless a more specific reason is known. Even an apparently empty log cannot rule out a missing operation. Primary traffic continues. [Realign the target and open a new verification window](#when-the-target-stops) before resuming replay.
 
 The open-source process is replaceable. Its durable state lives in one exclusively owned volume. Provision the directory before use and verify the mount on every start. An empty directory starts a new sequence at 1. The default relative path depends on the working directory. The private `oplog.db` file contains **unencrypted business requests, responses and cursor data**. Protect the directory even after records are retired. Authentication exchanges are excluded and the deployment identity is stored as a digest. A different target URI, including changed credentials, fails the identity check. A locked, unreadable or invalid log prevents startup. There is no memory-only fallback.
 
@@ -152,7 +161,7 @@ The worker logs the sequence, command, difference, target error code and any rul
 
 ### When the target stops
 
-An unresolved discrepancy, failed correction, exhausted retry, uncertain mutation, unsafe capture gap or queue limit sets `gap=true` and disconnects the target. The primary relay continues. The stop reason and unprocessed records remain on disk. No timer or normal restart reopens this window. If a storage failure also prevents recording the stop marker, quarantine the volume before restarting.
+An unresolved discrepancy, failed correction, exhausted retry, uncertain mutation, unsafe capture gap or queue limit sets `gap=true` and disconnects the target. The primary relay continues. The adapter persists the stop reason and retains committed, unprocessed records. No timer or normal restart reopens this window. If a storage failure also prevents recording the stop marker, quarantine the volume before restarting.
 
 1. Read `[MIRROR]` logs for the affected sequence and reason. Retain the old oplog for investigation and correct the cause.
 2. Quiesce writers for handover. Rebuild or realign the isolated target externally, including changes made while the target was disconnected. Stop external synchronization at the agreed boundary.
@@ -163,10 +172,10 @@ An unresolved discrepancy, failed correction, exhausted retry, uncertain mutatio
 - Replay acknowledged `insert`, `update`, `delete`, `findAndModify`, `find`, `count`, `distinct` and selected finite read-only `aggregate` pipelines. Large document sequences are split for the SDK, preserving ordered stop behavior and original operation indexes. Compare write counts, modification counts, upsert IDs, returned values, error indexes and codes.
 - Join primary cursor batches across sockets before executing the full query on the target. The SDK manages target cursor IDs and batches independently. Compare BSON types, values, document field order and multiplicity. Compare result order for sorts containing `_id`. Skip unstable pages. A cursor interrupted by a relevant write, missing batch, kill, expiry or budget limit cannot count as a match. The worker retains up to 256 open scans, expires idle scans after five minutes and limits a collected result to 32 MiB including per-document overhead.
 - Forward other traffic unchanged to the primary. Control commands, source rejections and unsupported reads can be skipped. Unobservable frames, compressed traffic, unacknowledged mutations, recognized DDL, transaction or retryable-write mutations and write pipelines such as `$out` or `$merge` can stop replay. Disable compression and retryable writes throughout the verification window.
-- Every five seconds while active, `[MIRROR]` reports `seq`, `checkpoint`, `pending`, retained bytes and the last verification lag. `matched` means first-pass agreement, `recovered` means agreement on recheck and `repaired` means a correction verified against the primary reply. The original mismatch remains counted in `different` or `suspect`. `drift` flags persistent differences on observed full-document point reads. Check `gap`, `stop`, `skipped`, `dropped`, `failed` and `uncertain` separately. Outcome counters restart with the process.
+- Every five seconds while active, `[MIRROR]` reports `seq`, `checkpoint`, `pending`, `unflushed`, retained bytes and the last verification lag. `matched` means first-pass agreement, `recovered` means agreement on recheck and `repaired` means a correction verified against the primary reply. The original mismatch remains counted in `different` or `suspect`. `drift` flags persistent differences on observed full-document point reads. Check `gap`, `stop`, `skipped`, `dropped`, `failed` and `uncertain` separately. Outcome counters restart with the process.
 - The adapter oplog covers captured traffic only. There is no MongoDB oplog tailing, full-database consistency scan, automatic data replacement, atomic cross-cluster commit or promotion of the shadow. Concurrent reads can observe different snapshots. A match does not prove an application driver can connect directly to 8.0.
 
-See [four-version acceptance results](e2e/MIRROR.md). To repeat the disposable standalone matrix, run the following command on Unix with Docker.
+See [historical four-version acceptance results](e2e/MIRROR.md). To repeat the disposable standalone matrix, run the following command on Unix with Docker.
 
 ```sh
 go test -tags=e2e -race -count=1 -timeout=10m -v -run '^TestMirror(Matrix|Restart)$' ./network
@@ -174,22 +183,28 @@ go test -tags=e2e -race -count=1 -timeout=10m -v -run '^TestMirror(Matrix|Restar
 
 ### Relay performance
 
-The relay and journal share one owned copy of a captured frame. When the destination is ready and no earlier frame is waiting, control traffic such as `ping` can use the input buffer directly. Both paths preserve socket order.
+The [latency test](network/relay_latency_test.go) alternates direct and relayed requests to the same simulated two-member legacy replica set over loopback TCP. It measures a client write through receipt of the complete reply on warmed connections, with only one client command outstanding. Each sample subtracts the direct round trip from the relayed round trip. The target uses the driver mock through a separate loopback adapter. The journal uses a real temporary bbolt file. Each `insert` contains seven small documents.
 
-Local microbenchmarks on macOS amd64 with Go 1.27.4 and `GOMAXPROCS=3` produced these medians against the previous implementation at `ae5e395`.
+In isolated mode the test waits for all replay checkpoints between samples, outside the timed interval. Continuous mode sends the next pair immediately and checks replay after each group. The following numbers are medians of three runs of 40 pairs per row on macOS amd64 with Go 1.27.4. All 960 relayed CRUD commands matched. A single isolated run on the synchronous version at `33255d6` measured added P50 of 86.25 ms for `count` and 86.64 ms for `insert`.
 
-| Measurement | Before | After |
-| --- | ---: | ---: |
-| In-memory relay `ping` round trip | 386 ns, 12 allocations | 110 ns, 1 allocation |
-| Journal, one request and reply at a time | 86.8 ms per pair | 87.1 ms per pair |
-| Journal, bursts of 32 requests then 32 replies | 86.9 ms per pair | 2.83 ms per pair |
-| Durable commits per pair in those bursts | 2 | 0.064 |
+| Request pattern | Command | Default added P50 / P95 | With `-relay-idle-wake=250us` added P50 / P95 |
+| --- | --- | ---: | ---: |
+| Isolated | `count` | 133 / 225 µs | 40 / 63 µs |
+| Isolated | `insert` | 116 / 226 µs | 44 / 96 µs |
+| Continuous | `count` | 28 / 42 µs | 28 / 65 µs |
+| Continuous | `insert` | 30 / 90 µs | 32 / 59 µs |
 
-The journal test measures total burst time divided by the number of pairs, including local bbolt syncs. A single pair still needs two commits. These tests exclude database round trips, replay checkpoints and target lag. End-to-end throughput depends on storage, concurrency and both databases.
+The optional `-relay-idle-wake=250us` setting periodically wakes the local gnet loop. A single ticker serves all clients, skips intervals with traffic, and stops when the last client disconnects. It sends no MongoDB probes. On this host the [idle CPU test](network/relay_idle_cpu_test.go) measured **18.46% of one CPU core** at 250 µs versus 0.05% with the default disabled, using the median of three three-second samples with one idle client. Leave the setting off unless the reduction in latency justifies that cost.
+
+The tests do not establish a 50 µs upper bound or predict performance on a live replica set. Replay throughput still depends on storage and target latency. Monitor `pending` and `lag_ms` under sustained load.
+
+Run the TCP tests without the race detector for timings. These commands require no Docker or existing databases. The last benchmark times the background writer through the final commit in each burst, excluding replay checkpoints. A burst of 32 request/reply pairs took one journal commit in this run.
 
 ```sh
-GOMAXPROCS=3 go test ./network -run '^$' -bench '^BenchmarkRelayPing$' -benchmem -benchtime=300ms -count=5
-GOMAXPROCS=3 go test ./mirror -run '^$' -bench '^BenchmarkRecordLoop$' -benchmem -benchtime=40x -count=3
+go test -tags=e2e -count=3 -v -run '^TestRelay(IdleWake)?Latency$' ./network
+go test -tags=e2e -count=3 -v -run '^TestRelayIdleCPU$' ./network  # macOS and Linux
+go test ./network -run '^$' -bench '^BenchmarkRelayPing$' -benchmem -benchtime=300ms
+go test ./mirror -run '^$' -bench '^BenchmarkRecordLoop$' -benchmem -benchtime=10x
 ```
 
 ## Translation mode compatibility and tests
