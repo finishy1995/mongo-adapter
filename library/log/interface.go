@@ -67,7 +67,7 @@ func SetLevelWithString(level string) {
 		SetLevel(DEBUG)
 	case "INFO":
 		SetLevel(INFO)
-	case "WARNING":
+	case "WARN", "WARNING":
 		SetLevel(WARNING)
 	case "ERROR":
 		SetLevel(ERROR)

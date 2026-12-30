@@ -4,8 +4,9 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
-	"io"
 	"math/rand"
+
+	"go.mongodb.org/mongo-driver/bson"
 )
 
 // readCString reads a C-style string from the provided buffer
@@ -28,25 +29,18 @@ func getRandomString(length int) string {
 	return string(b)
 }
 
-// 从 io.Reader 读取一个 BSON 文档完整 []byte
-func readBSONBytes(reader io.Reader) ([]byte, error) {
-	// 先读 4 字节长度
-	var length int32
-	err := binary.Read(reader, binary.LittleEndian, &length)
-	if err != nil {
-		return nil, fmt.Errorf("read bson length: %w", err)
+// Read a single document without allocating based on an untrusted length.
+func readBSONBytes(buf *bytes.Buffer) (bson.Raw, error) {
+	if buf.Len() < 4 {
+		return nil, fmt.Errorf("missing BSON length")
 	}
-	if length < 5 || length > 16*1024*1024 { // 简单校验
-		return nil, fmt.Errorf("unrealistic bson length: %d", length)
+	n := int(binary.LittleEndian.Uint32(buf.Bytes()))
+	if n < 5 || n > buf.Len() || n > 16*1024*1024 {
+		return nil, fmt.Errorf("invalid BSON length %d", n)
 	}
-
-	// 已经读了4字节，还需要再读length-4字节
-	buf := make([]byte, length)
-	binary.LittleEndian.PutUint32(buf[:4], uint32(length))
-
-	// 读剩下的length-4字节
-	if _, err := io.ReadFull(reader, buf[4:]); err != nil {
-		return nil, fmt.Errorf("read bson body: %w", err)
+	raw := bson.Raw(buf.Next(n))
+	if raw[n-1] != 0 {
+		return nil, fmt.Errorf("missing BSON terminator")
 	}
-	return buf, nil
+	return raw, nil
 }

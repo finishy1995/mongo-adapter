@@ -58,28 +58,27 @@ func (s *Server) OnClose(c gnet.Conn, err error) (action gnet.Action) {
 
 func (s *Server) OnTraffic(c gnet.Conn) (action gnet.Action) {
 	for {
-		// MongoDB 协议头固定4 + 4 + 4 + 4 = 16字节
-		header, _ := c.Peek(16)
-		if len(header) < 16 {
-			break // 半包
+		header, err := c.Peek(protocol.HeaderSize)
+		if errors.Is(err, io.ErrShortBuffer) {
+			break
 		}
-		// 取前4字节为包长（含头），小端序
-		length := int(binary.LittleEndian.Uint32(header[:4]))
-		if length < 16 {
-			// 协议错误，直接断开
+		if err != nil || len(header) < protocol.HeaderSize {
 			return gnet.Close
 		}
-		// 判断整包是否到齐
-		full, _ := c.Peek(length)
-		if len(full) < length {
-			break // 半包
-		}
-		// 交给 protocolServer 处理
-		if !s.protocolServer.OnMessage(c, full[:length]) {
+		length := int(binary.LittleEndian.Uint32(header))
+		if length < protocol.HeaderSize || length > protocol.MaxMessageSize {
 			return gnet.Close
 		}
-		// 消费掉已处理数据
-		c.Discard(length)
+		full, err := c.Peek(length)
+		if errors.Is(err, io.ErrShortBuffer) {
+			break
+		}
+		if err != nil || len(full) < length || !s.protocolServer.OnMessage(c, full[:length]) {
+			return gnet.Close
+		}
+		if n, err := c.Discard(length); err != nil || n != length {
+			return gnet.Close
+		}
 	}
 	return
 }

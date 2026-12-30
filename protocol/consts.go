@@ -1,6 +1,11 @@
 package protocol
 
 const (
+	HeaderSize     = 16
+	MaxMessageSize = 48_000_000
+)
+
+const (
 	OP_REPLY        int32 = 1
 	OP_UPDATE       int32 = 2001
 	OP_INSERT       int32 = 2002
