@@ -127,7 +127,18 @@ func (a *statusAPI) reload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	if err := a.live.reload(r.Context()); err != nil {
+	force := false
+	switch r.URL.RawQuery {
+	case "", "force=false":
+	case "force=true":
+		force = true
+		log.Warnf("Forced reload requested, bypassing the safety scan for this request")
+	default:
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "expected only force=true or force=false"})
+		return
+	}
+	if err := a.live.reload(r.Context(), force); err != nil {
 		code := http.StatusBadRequest
 		switch err {
 		case routing.ErrConflict, routing.ErrUnconfirmed:
@@ -137,13 +148,21 @@ func (a *statusAPI) reload(w http.ResponseWriter, r *http.Request) {
 		case context.DeadlineExceeded, context.Canceled:
 			code = http.StatusGatewayTimeout
 		}
+		body := map[string]string{"error": err.Error()}
+		var issue *routing.SafetyError
+		if errors.As(err, &issue) {
+			code, body["check"] = http.StatusConflict, issue.Check
+		}
 		w.WriteHeader(code)
-		_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+		_ = json.NewEncoder(w).Encode(body)
 		return
 	}
 	st := a.live.router.Plan.Status()
-	log.Infof("Routing generation %d active, writer %s", st.Generation, st.Writer)
-	_ = json.NewEncoder(w).Encode(st)
+	log.Infof("Routing generation %d active, writer %s, force=%t", st.Generation, st.Writer, force)
+	_ = json.NewEncoder(w).Encode(struct {
+		routing.Status
+		Forced bool `json:"forced"`
+	}{st, force})
 }
 
 // HTTP polling never creates a database operation. Probe each side independently

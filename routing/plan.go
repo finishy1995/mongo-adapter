@@ -35,12 +35,13 @@ type Selection struct {
 
 type Status struct {
 	Selection
-	Generation  uint64 `json:"generation"`
-	DelayMS     int64  `json:"switch_delay_ms"`
-	InFlight    int    `json:"in_flight"`
-	Waiting     int    `json:"waiting"`
-	Unconfirmed uint64 `json:"unconfirmed"`
-	SwitchingTo string `json:"switching_to,omitempty"`
+	Generation  uint64       `json:"generation"`
+	DelayMS     int64        `json:"switch_delay_ms"`
+	InFlight    int          `json:"in_flight"`
+	Waiting     int          `json:"waiting"`
+	Unconfirmed uint64       `json:"unconfirmed"`
+	SafetyScan  SafetyStatus `json:"safety_scan"`
+	SwitchingTo string       `json:"switching_to,omitempty"`
 }
 
 type distribution struct {
@@ -67,10 +68,12 @@ type Plan struct {
 	unconfirmed       uint64
 	switchingTo       string
 	drained, resume   chan struct{}
+	safety            safetyScan
 }
 
 func New(targets []*Target, initial Selection) (*Plan, error) {
 	p := &Plan{Targets: targets, fixed: make(map[string]Route, len(targets))}
+	p.safety.wake = make(chan struct{}, 1)
 	if len(targets) == 0 || len(targets) > 256 {
 		return nil, ErrInvalid
 	}
@@ -200,7 +203,11 @@ func (p *Plan) Status() Status {
 	d := p.current.Load()
 	s := d.Selection
 	s.Routes = slices.Clone(s.Routes)
-	return Status{Selection: s, Generation: d.generation, DelayMS: d.Delay.Milliseconds(), InFlight: p.inFlight, Waiting: p.waiting, Unconfirmed: p.unconfirmed, SwitchingTo: p.switchingTo}
+	return Status{
+		Selection: s, Generation: d.generation, DelayMS: d.Delay.Milliseconds(),
+		InFlight: p.inFlight, Waiting: p.waiting, Unconfirmed: p.unconfirmed,
+		SafetyScan: p.safety.statusLocked(), SwitchingTo: p.switchingTo,
+	}
 }
 
 var (
@@ -224,6 +231,16 @@ func (p *Plan) probe(ctx context.Context, i int) error {
 }
 
 func (p *Plan) Reload(ctx context.Context, s Selection, hook CatchUp) error {
+	return p.reload(ctx, s, hook, false)
+}
+
+// ForceReload bypasses only the safety scan for this request.
+// It never bypasses target validation, write draining or a CDC veto.
+func (p *Plan) ForceReload(ctx context.Context, s Selection, hook CatchUp) error {
+	return p.reload(ctx, s, hook, true)
+}
+
+func (p *Plan) reload(ctx context.Context, s Selection, hook CatchUp, force bool) (err error) {
 	if !p.reloading.CompareAndSwap(false, true) {
 		return ErrConflict
 	}
@@ -237,18 +254,63 @@ func (p *Plan) Reload(ctx context.Context, s Selection, hook CatchUp) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	if next.writer == old.writer {
-		p.current.Store(next)
-		return nil
-	}
-	if p.fixed[next.Writer].Mode == "forward" {
+	if next.writer != old.writer && p.fixed[next.Writer].Mode == "forward" {
 		return ErrForward
-	}
-	if err = p.probe(ctx, next.writer); err != nil {
-		return err
 	}
 
 	p.mu.Lock()
+	if !force {
+		if problem := p.safety.collectLocked(); problem != nil {
+			p.mu.Unlock()
+			return problem
+		}
+	}
+	if next.writer == old.writer {
+		p.current.Store(next)
+		p.mu.Unlock()
+		return nil
+	}
+	ctx, cancel := context.WithCancelCause(ctx)
+	if !force {
+		p.safety.cancel = cancel
+	}
+	p.mu.Unlock()
+	defer cancel(nil)
+	// A new risk observed during either probe, drain, delay or the CDC
+	// check vetoes this reload even if the client disconnects immediately.
+	// Decide and release the waiters under the same lock as observation.
+	publish := false
+	defer func() {
+		p.mu.Lock()
+		if !force {
+			p.safety.collectLocked()
+			p.safety.cancel = nil
+		}
+		if problem, ok := context.Cause(ctx).(*SafetyError); ok {
+			err = problem
+		} else if ctx.Err() != nil {
+			err = ctx.Err()
+		} else if publish {
+			p.Targets[next.writer].Unavailable.Store(false)
+			p.current.Store(next)
+		}
+		if p.resume != nil {
+			close(p.resume)
+			p.resume, p.drained, p.switchingTo = nil, nil, ""
+		}
+		p.mu.Unlock()
+	}()
+	if err = p.probe(ctx, next.writer); err != nil {
+		return err
+	}
+	p.mu.Lock()
+	if !force {
+		p.safety.collectLocked()
+	}
+	if ctx.Err() != nil {
+		p.mu.Unlock()
+		return ctx.Err()
+	}
 	before := p.unconfirmed
 	drained := make(chan struct{})
 	p.drained, p.resume, p.switchingTo = drained, make(chan struct{}), next.Writer
@@ -256,19 +318,6 @@ func (p *Plan) Reload(ctx context.Context, s Selection, hook CatchUp) error {
 		close(drained)
 	}
 	p.mu.Unlock()
-	// Publish both the read schedule and writer together, or keep both old.
-	// Always release waiters, including on cancellation or a failed hook.
-	publish := false
-	defer func() {
-		p.mu.Lock()
-		if publish {
-			p.Targets[next.writer].Unavailable.Store(false)
-			p.current.Store(next)
-		}
-		close(p.resume)
-		p.resume, p.drained, p.switchingTo = nil, nil, ""
-		p.mu.Unlock()
-	}()
 	select {
 	case <-ctx.Done():
 		return ctx.Err()

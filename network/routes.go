@@ -36,13 +36,18 @@ type Backend struct {
 }
 
 type routedSocket struct {
-	conn       net.Conn
-	stop       func() bool
-	stream     *Backend
-	streamName string
+	conn         net.Conn
+	stop         func() bool
+	endRetryScan func()
+	stream       *Backend
+	streamName   string
 }
 
 func (d *routedSocket) close() {
+	if d.endRetryScan != nil {
+		d.endRetryScan()
+		d.endRetryScan = nil
+	}
 	if d.stop != nil {
 		d.stop()
 	}
@@ -115,8 +120,16 @@ func (r *Routes) execute(ctx context.Context, server *protocol.Server, session *
 		return server.Execute(ctx, session, nil) // exhaust owns its original client
 	}
 	name, _ := protocol.CommandName(frame)
-	if r.Switchable && !protocol.CutoverSafe(frame) {
-		return server.CommandFailure(frame, name, 20, "live routing requires trusted clients, uncompressed commands and retryWrites=false without transactions")
+	var command protocol.LiveCommand
+	if r.Switchable {
+		var ok bool
+		command, ok = protocol.InspectLiveCommand(frame)
+		if !ok {
+			return server.CommandFailure(frame, name, 20, "live routing requires trusted clients, uncompressed commands and no transactions")
+		}
+		if command.Retryable && socket.endRetryScan == nil {
+			socket.endRetryScan = r.Plan.ObserveSafety(routing.RetryableWrites)
+		}
 	}
 	if r.Observe != nil {
 		r.Observe(name, frame)
@@ -129,7 +142,7 @@ func (r *Routes) execute(ctx context.Context, server *protocol.Server, session *
 		// Switchable listeners advertise the adapter address and the same
 		// translated batch limits even while the writer uses raw forwarding.
 		if r.Switchable && protocol.IsHandshake(name) {
-			return server.Execute(protocol.WithClient(ctx, r.Backends[i].Client), session, frame)
+			return server.LiveHello(protocol.WithClient(ctx, r.Backends[i].Client), session, frame)
 		}
 		return r.send(ctx, server, session, socket, i, frame, name, start)
 	}
@@ -161,7 +174,15 @@ func (r *Routes) execute(ctx context.Context, server *protocol.Server, session *
 	if err != nil {
 		return protocol.Response{}
 	}
-	resp := r.send(ctx, server, session, socket, i, frame, name, start)
+	var resp protocol.Response
+	if b := &r.Backends[i]; command.Retryable && b.Address == "" {
+		resp = server.ExecuteRetryable(protocol.WithClient(ctx, b.Client), session, frame, name, command.Session)
+		if name == "bulkWrite" {
+			r.native.remember(resp.PrimaryReply(), i)
+		}
+	} else {
+		resp = r.send(ctx, server, session, socket, i, frame, name, start)
+	}
 	r.Plan.Done(resp.PrimaryReply() != nil || name == "killCursors")
 	return resp
 }

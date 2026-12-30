@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/bson/primitive"
 )
 
 func TestRoutedCommandPolicy(t *testing.T) {
@@ -91,7 +92,6 @@ func TestRouteOldQueryAndKill(t *testing.T) {
 
 func TestCutoverCommandGuards(t *testing.T) {
 	for _, d := range []bson.D{
-		{{Key: "insert", Value: "items"}, {Key: "txnNumber", Value: int64(3)}},
 		{{Key: "find", Value: "items"}, {Key: "autocommit", Value: false}},
 		{{Key: "commitTransaction", Value: 1}},
 		{{Key: "saslStart", Value: 1}},
@@ -101,7 +101,7 @@ func TestCutoverCommandGuards(t *testing.T) {
 			frame(OP_MSG, msgBody(document(t, d))),
 			frame(OP_QUERY, queryBody("admin.$cmd", document(t, d))),
 		} {
-			if CutoverSafe(f) {
+			if _, ok := InspectLiveCommand(f); ok {
 				t.Fatalf("admitted %s", d[0].Key)
 			}
 			reply := NewServer().CommandFailure(f, d[0].Key, 20, "unsupported").PrimaryReply()
@@ -111,7 +111,56 @@ func TestCutoverCommandGuards(t *testing.T) {
 		}
 	}
 	valid := bson.D{{Key: "insert", Value: "items"}, {Key: "documents", Value: bson.A{bson.M{"txnNumber": 3}}}}
-	if !CutoverSafe(frame(OP_MSG, msgBody(document(t, valid)))) || CutoverSafe(nil) || CutoverSafe(frame(OP_MSG, []byte{1, 0, 0, 0})) {
-		t.Fatal("incorrect guard on business fields or malformed input")
+	if cmd, ok := InspectLiveCommand(frame(OP_MSG, msgBody(document(t, valid)))); !ok || cmd.Retryable {
+		t.Fatal("business field treated as a retryable write")
+	}
+	valid = append(valid, bson.E{Key: "txnNumber", Value: int64(1)})
+	if cmd, ok := InspectLiveCommand(frame(OP_MSG, msgBody(document(t, valid)))); !ok || !cmd.Retryable {
+		t.Fatal("retryable write not observed")
+	}
+	seq := sequence("documents", document(t, bson.D{{Key: "txnNumber", Value: 42}}))
+	for _, retry := range []bool{false, true} {
+		d := bson.D{{Key: "insert", Value: "items"}}
+		if retry {
+			d = append(d, bson.E{Key: "txnNumber", Value: int64(1)})
+		}
+		body := msgBody(document(t, d))
+		for _, sections := range [][]byte{
+			append(bytes.Clone(body), seq...),
+			bytes.Join([][]byte{body[:4], seq, body[4:]}, nil),
+		} {
+			if cmd, ok := InspectLiveCommand(frame(OP_MSG, sections)); !ok || cmd.Retryable != retry {
+				t.Fatal("incorrect document sequence classification")
+			}
+		}
+	}
+	for _, f := range [][]byte{nil, frame(OP_MSG, []byte{1, 0, 0, 0})} {
+		if _, ok := InspectLiveCommand(f); ok {
+			t.Fatal("accepted malformed input")
+		}
+	}
+}
+
+func BenchmarkLiveCommandInspection(b *testing.B) {
+	lsid := bson.M{"id": primitive.Binary{Subtype: 4, Data: make([]byte, 16)}}
+	body := msgBody(document(b, bson.D{{Key: "insert", Value: "orders"}, {Key: "lsid", Value: lsid}, {Key: "txnNumber", Value: int64(1)}, {Key: "$db", Value: "shop"}}))
+	doc := document(b, bson.D{{Key: "data", Value: bytes.Repeat([]byte{1}, 1024)}})
+	for _, size := range []struct {
+		name string
+		n    int
+	}{{"one", 1}, {"thousand", 1000}} {
+		docs := make([][]byte, size.n)
+		for i := range docs {
+			docs[i] = doc
+		}
+		msg := frame(OP_MSG, append(bytes.Clone(body), sequence("documents", docs...)...))
+		b.Run(size.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if c, ok := InspectLiveCommand(msg); !ok || !c.Retryable {
+					b.Fatal("missing retryable write")
+				}
+			}
+		})
 	}
 }

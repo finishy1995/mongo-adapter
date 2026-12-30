@@ -106,6 +106,11 @@ func runCommand(ctx context.Context, database, name string, cmd any, handshake b
 	response := bson.M{
 		"ok": 1, "hosts": []string{exposeAddr}, "primary": exposeAddr, "me": exposeAddr,
 	}
+	if ctx.Value(liveHelloKey{}) == true {
+		if setName, ok := result.Lookup("setName").StringValueOK(); ok && setName != "" {
+			response["setName"] = setName
+		}
+	}
 	if name == "hello" {
 		response["isWritablePrimary"] = true
 	} else {

@@ -44,7 +44,7 @@ targets:
     read-percent: 0
 ```
 
-Connect clients to `mongodb://127.0.0.1:37017/?directConnection=true&retryWrites=false`. Clients should use acknowledged writes and timeouts longer than the expected drain and pause. Use a single YAML mapping. Explicit command-line flags override the file on startup and every reload.
+For cutover, connect clients to `mongodb://127.0.0.1:37017/?directConnection=true&retryWrites=false`. Before migration, applications using a reloadable route can keep retryable writes enabled on an eligible replica set. See [Safety scan](#safety-scan) for when to disable them. Use acknowledged writes and timeouts longer than the expected drain and pause. Use a single YAML mapping. Explicit command-line flags override the file on startup and every reload.
 
 | Setting | Behavior |
 | --- | --- |
@@ -72,16 +72,38 @@ For split reads, the original target owns subsequent batches across sockets and 
 
 Raw responses and commands outside the split policy keep their native cursor IDs. A reloadable adapter remembers the 4,096 most recent native IDs and their owners. If two deployments issue the same native ID, the latest reply wins. An unknown native ID goes to the current writer. Finish long scans before cutover if these limits could apply.
 
-### Access and compatibility
+### Authentication and transactions
 
-- The fixed forward route keeps the client's original authentication socket. For a replica set it rewrites discovery to the adapter and retires sockets after an election. Use an explicit reachable `expose` address. Disable compression for multi-target routing.
-- **Setting `reload-token-file` activates the following restrictions for the entire run**, including before the first reload. The token protects the HTTP reload endpoint only. Restrict the MongoDB listener to trusted applications that can share the same database privileges.
-  - Applications connect to the adapter without MongoDB credentials. A `parse` target can authenticate with its own service account in the upstream URI. A `forward` source that requires each application connection to authenticate cannot use live switching in this release. Keep source authentication enabled and use a compatible route.
-  - Set `retryWrites=false` on the application connection. The adapter rejects commands carrying `txnNumber`, including the first attempt of a retryable write. An independent target may lack the old writer's retry history.
-  - Explicit multi-document transactions are rejected even when no switch is underway. Disabling retryable writes does not enable transactions. Supported ordinary writes wait during cutover.
-  - The adapter translates discovery so clients see a single endpoint with conservative batch limits. Test driver compatibility across both versions.
-- A parsed read uses its configured identity independently of any source-side authentication. Restrict access to the application listener accordingly.
-- `GET /compatibility` is an advisory [rule scan](mirror/rules.go) of supported command shapes on multi-target routes. The bounded background checker conservatively checks all known version boundaries. It issues no database writes. Findings contain namespace names and counts, stay in memory and reset on restart.
+Keep the MongoDB listener private. On a reloadable route, every application connects without MongoDB credentials. Allow only trusted applications that can share database privileges. Each `parse` target can use its own service credentials in the target URI. A `forward` source requiring client authentication cannot use live switching in this release. Keep the source's authentication enabled and use a compatible route. A parsed read uses its configured identity independently of source authentication.
+
+| Writer and configuration | Application authentication | Explicit multi-document transactions |
+| --- | --- | --- |
+| Fixed `forward` | Passed through to the source | Transaction commands and session IDs pass through to the writer. Transaction reads stay on that writer even with read splitting. |
+| Fixed `parse` | Upstream service account | Unsupported. Translation replaces the client session and cannot preserve a transaction across commands. |
+| Reloadable `forward` or `parse` | Client authentication rejected | Rejected from startup, even before the first reload. An open transaction cannot move to another deployment. |
+
+The fixed forward route retains the client's authentication socket. For a replica set it rewrites discovery to the adapter and retires sockets after an election. Use a reachable `expose` address. Disable compression for multi-target routing. For reloadable routes use `directConnection=true` without pinning a replica set name. The adapter advertises the current writer's replica set name when available and limits discovery to the adapter endpoint.
+
+MongoDB binds a [transaction to its session](https://www.mongodb.com/docs/manual/core/transactions/#transactions-and-sessions). Replica set transactions require [feature compatibility version 4.0 or later](https://www.mongodb.com/docs/manual/core/transactions-production-consideration/#feature-compatibility). A 3.6 source cannot run multi-document transactions. Setting `retryWrites=false` does not enable transaction support.
+
+### Reload token
+
+`reload-token-file` points to a file containing a single private random string of at least 16 non-whitespace characters. Operators send that string in the HTTP `Authorization: Bearer …` header. It authorizes only `POST /reload`, including forced reloads. MongoDB credentials are configured separately. Without the file setting the endpoint is disabled (HTTP 404).
+
+The adapter reads the token once at startup. Restart the adapter to rotate it. Restrict file access to the service and authorized operators. Keep the HTTP listener on loopback or behind a private TLS endpoint. Mount the configuration **directory** if your editor replaces the YAML by rename.
+
+### Safety scan
+
+**The safety scan is a best-effort check. Operators remain responsible for checking every application instance, connection pool, adapter and other writer.** A clean result cannot establish that retries are disabled everywhere or that CDC has caught up.
+
+The first [safety check](routing/safety.go) is `retryable_writes`. An application can use [retryable writes](https://specifications.readthedocs.io/en/latest/retryable-writes/retryable-writes/) in normal operation, including hours before a planned reload. If an old write succeeded but its acknowledgement was lost, a retry on another deployment may apply it again. For example, an increment already replicated by CDC could be counted twice.
+
+- The adapter cannot see the application's connection string. It observes a top-level `txnNumber` on a non-transaction command and marks that client socket until disconnection. The first observation and the close send nonblocking notifications. A background worker aggregates counters without storing BSON, credentials or session IDs. The counters preserve observations if notifications coalesce.
+- Before calling `POST /reload`, set `retryWrites=false` on **every application client**, replace the old pools and resolve outstanding or uncertain writes. There is no fixed waiting period. An idle connection that previously issued a retryable write remains flagged until closed. Clients that have not yet sent such a command, disconnected clients with pending retries and other adapter instances may escape detection. Observations are local and reset on restart.
+- Inspect `GET /status` on each adapter. The last scan reports `routing.safety_scan.blocked` and the number of flagged connections in `routing.safety_scan.checks.retryable_writes`. Normal reloads include pending observations in the decision, even for read-only changes. A blocked request returns HTTP 409 with `check` set to `retryable_writes`. The current route stays active. A newly observed retryable write during cutover cancels the switch and releases held writes to the old writer.
+- An authorized operator can use **`POST /reload?force=true`** if the scan itself prevents a verified cutover. This bypasses all safety scan checks for that request only. It leaves observations intact. Authentication, configuration checks, allowed switch directions, concurrent reload exclusion, writer probes, drain, delay and the CDC hook still apply. The adapter logs the override and includes `forced` in a successful response. A forced switch with live retries can duplicate writes.
+
+The independent `GET /compatibility` [rule scan](mirror/rules.go) reports command compatibility findings on multi-target routes. These advisory findings contain namespace names and counts, stay in memory and reset on restart. They do not block reloads.
 
 ## Live writer change
 
@@ -93,13 +115,12 @@ Raw responses and commands outside the split policy keep their native cursor IDs
 | Unchanged | Same target | Replace read schedule and delay immediately |
 
 1. Prepare matching data, indexes and validators. Run [MongoShake](https://github.com/alibaba/MongoShake) or another CDC tool outside the adapter. Check version support and replication lag. For a MongoDB 3.6 replica set source, evaluate MongoShake's `oplog` reader. A standalone source has no replication oplog. Validate your actual source and destination versions.
-2. Give the adapter a private random bearer token file (at least 16 non-whitespace characters), readable only by the service and authorized operators. Keep the HTTP listener on loopback or behind a private TLS endpoint. The token is loaded at startup. Mount the configuration **directory** if your editor replaces files by rename.
+2. Configure the [reload token](#reload-token) at startup. Before the switch, disable application retries, rotate the pools and complete the operator checks in [Safety scan](#safety-scan).
 3. Change `write-target: legacy` to `write-target: upgraded` in the same file. Set the old writer's read share to zero unless it will continue receiving changes. Ensure there are no independent writers and CDC is caught up. Apply the file with an empty POST.
 
 ```sh
-curl --fail-with-body -X POST \
-  -H "Authorization: Bearer $(cat /etc/mongo-adapter/reload.token)" \
-  http://127.0.0.1:8080/reload
+printf 'Authorization: Bearer %s\n' "$(cat /etc/mongo-adapter/reload.token)" |
+  curl --fail-with-body -X POST -H @- http://127.0.0.1:8080/reload
 curl -fsS http://127.0.0.1:8080/status
 ```
 
@@ -119,6 +140,7 @@ The wait holds one current request per socket and uses the normal bounded socket
 
 ### TODO
 
+- [ ] Support authenticated applications during a live writer change, including authenticated forward sources. Preserve authorization boundaries on parsed reads and after switching. Test existing connections, newly opened connections and failed authentication without weakening source authentication.
 - [ ] Coordinate writer changes across multiple adapter instances. All instances must hold new writes and drain in-flight writes before checking the final CDC watermark. Release held writes only after a shared decision on the writer and routing generation. Prevent disconnected or restarting instances with stale configuration from writing to the previous target. Test delayed, failed and restarted instances to verify that the two targets never accept application writes concurrently.
 
 ## HTTP monitoring
@@ -130,7 +152,8 @@ The wait holds one current request per socket and uses the normal bounded socket
 | `GET /health` | HTTP 200 when the writer is healthy, 503 on startup, writer probe failure or shutdown. An unhealthy reader does not take the writer offline. |
 | `GET /status` | Uptime, traffic, current writer and priority-sorted targets. Each includes `primary`, `ok`, requested and effective read percentages, initial reads, fallback and writer-command counts. |
 | `GET /compatibility` | Multi-target advisory findings, sorted by frequency. |
-| `POST /reload` | Bearer token required. Returns active routing status on success. Disabled routes return 404. |
+| `POST /reload` | Bearer token required. Runs the safety scan and returns routing status on success. Disabled routes return 404. |
+| `POST /reload?force=true` | Same authentication. Skips the safety scan once. All other switch checks remain in effect. |
 
 Inspect `routing.generation`, `switch_delay_ms`, `switching_to`, `in_flight`, `waiting` and `unconfirmed` during migration. Writer commands include conservative fallbacks such as DDL and unclassified requests. The cumulative `unconfirmed` count includes writes with no reply. A new unknown outcome during drain vetoes that switch. Check earlier uncertain outcomes separately. Monitor external CDC lag independently.
 
@@ -140,13 +163,13 @@ Inspect `routing.generation`, `switch_delay_ms`, `switching_to`, `in_flight`, `w
 
 The [disposable smoke test](e2e/compose_smoke.py) uses a second local 8.0 container and checks that this target stays empty without CDC. The [read-only comparison tool](e2e/compare-soak/main.go) remains available for separately synchronized copies of this workload. Stop independent writers and verify CDC catch-up before comparing. Historical mirror throughput and equality results do not describe the new router.
 
-[Routing tests](network/routes_test.go) use simulated loopback upstreams. [Admission tests](routing/plan_test.go) cover drain timing, cancellation, failed promotion and a delayed CDC hook. These tests do not establish live CDC or production cutover behavior.
+[Routing tests](network/routes_test.go) use simulated loopback upstreams. [Admission tests](routing/plan_test.go) cover drain timing, cancellation, failed promotion and a delayed CDC hook. [Session tests](network/retry_test.go) use the Go driver with a simulated replica set to check retryable writes and fixed-forward transaction frames. They do not establish transaction isolation, deduplication or cutover behavior on live databases.
 
 ## Translation mode compatibility and tests
 
 The adapter accepts `OP_QUERY` commands on `<db>.$cmd` and `OP_MSG` with a single body plus write sequences for `insert`, `update`, `delete` and `bulkWrite`. It translates legacy PyMongo raw and exhaust queries, `OP_GET_MORE`, and unacknowledged insert, update and delete messages. The `getLastError` shim covers an immediately preceding legacy write on the same socket with the default acknowledgement.
 
-The upstream driver embeds write sequences in one BSON command. To leave room for command metadata and array keys, the handshake advertises at most 16 MiB + 16 KiB per message and 1,000 operations per batch. Drivers can split larger writes. Smaller upstream limits still apply. Checksums, compression, client transactions and general legacy opcode support are outside this compatibility scope. The adapter supplies its own upstream sessions. The legacy `getnonce` reply provides no authentication.
+The upstream driver embeds write sequences in one BSON command. To leave room for command metadata and array keys, the handshake advertises at most 16 MiB + 16 KiB per message and 1,000 operations per batch. Drivers can split larger writes. Smaller upstream limits still apply. Checksums, compression, client transactions and general legacy opcode support are outside this compatibility scope. Translation normally supplies its own upstream sessions. Use `retryWrites=false` for fixed parsed routes. On reloadable parsed routes, retryable writes preserve the application's session UUID and transaction number using the pinned v1 driver's version-specific `XSession` interface. Recheck this path before a driver upgrade. The legacy `getnonce` reply provides no authentication.
 
 ### Single-target performance
 

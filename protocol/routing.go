@@ -286,32 +286,6 @@ func MergeKills(legacy, target []byte) []byte {
 	return out
 }
 
-// CutoverSafe excludes operations whose transaction or authentication state
-// cannot be transferred to another deployment. The writer gate treats every
-// unclassified command as a potential mutation.
-func CutoverSafe(frame []byte) bool {
-	if len(frame) < HeaderSize+4 {
-		return false
-	}
-	op := int32(binary.LittleEndian.Uint32(frame[12:]))
-	if op == OP_KILL_CURSORS {
-		return true
-	}
-	e, err := readEnvelope(op, frame[HeaderSize:])
-	if err != nil {
-		return false
-	}
-	if len(e.body) == 0 {
-		return true
-	}
-	for _, key := range []string{"autocommit", "startTransaction", "txnNumber", "saslStart", "saslContinue", "authenticate", "speculativeAuthenticate", "commitTransaction", "abortTransaction"} {
-		if e.body.Lookup(key).Type != 0 {
-			return false
-		}
-	}
-	return true
-}
-
 // CommandFailure is a local refusal before any upstream dispatch.
 func (s *Server) CommandFailure(frame []byte, name string, code int32, message string) Response {
 	if NoReply(frame) || len(frame) < HeaderSize {

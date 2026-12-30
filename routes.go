@@ -115,11 +115,14 @@ func openRoutes(parent context.Context, cfg config, ready <-chan struct{}) (*liv
 	if err != nil {
 		return nil, err
 	}
+	if l.router.Switchable {
+		l.workers.Go(func() { l.router.Plan.RunSafetyScan(ctx) })
+	}
 	ok = true
 	return l, nil
 }
 
-func (l *liveRoutes) reload(ctx context.Context) error {
+func (l *liveRoutes) reload(ctx context.Context, force bool) error {
 	if !l.reloading.CompareAndSwap(false, true) {
 		return routing.ErrConflict
 	}
@@ -136,6 +139,9 @@ func (l *liveRoutes) reload(ctx context.Context) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second+next.switchDelay)
 	defer cancel()
+	if force {
+		return l.router.Plan.ForceReload(ctx, next.selection(), l.catchUp)
+	}
 	return l.router.Plan.Reload(ctx, next.selection(), l.catchUp)
 }
 

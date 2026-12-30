@@ -31,6 +31,11 @@ type readNode struct {
 
 func newReadNode(t *testing.T, wire, n int, answer func(string, bson.Raw) bson.M) *readNode {
 	t.Helper()
+	return newWireNode(t, wire, n, "", answer)
+}
+
+func newWireNode(t *testing.T, wire, n int, setName string, answer func(string, bson.Raw) bson.M) *readNode {
+	t.Helper()
 	ln := listenTest(t)
 	node := &readNode{addr: ln.Addr().String(), answer: answer}
 	var workers sync.WaitGroup
@@ -56,6 +61,9 @@ func newReadNode(t *testing.T, wire, n int, answer func(string, bson.Raw) bson.M
 						doc = bson.M{"ok": 1, "ismaster": true, "isWritablePrimary": true, "minWireVersion": 0,
 							"maxWireVersion": wire, "maxBsonObjectSize": 16 << 20, "maxMessageSizeBytes": 48_000_000,
 							"maxWriteBatchSize": 100_000, "logicalSessionTimeoutMinutes": 30}
+						if setName != "" {
+							doc["setName"], doc["hosts"], doc["primary"], doc["me"] = setName, bson.A{node.addr}, node.addr, node.addr
+						}
 					case name == "endSessions" || name == "ping":
 					default:
 						node.calls.Add(1)

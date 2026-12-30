@@ -52,9 +52,9 @@ targets:
 	}
 	l := &liveRoutes{cfg: cfg, router: network.Routes{Plan: p}}
 	a := &statusAPI{metrics: &plugins.Metrics{}, live: l}
-	call := func(method, token string, want int) {
+	request := func(method, token, path string, want int) {
 		t.Helper()
-		req := httptest.NewRequest(method, "/reload", nil)
+		req := httptest.NewRequest(method, path, nil)
 		req.Header.Set("Authorization", "Bearer "+token)
 		w := httptest.NewRecorder()
 		a.ServeHTTP(w, req)
@@ -62,11 +62,21 @@ targets:
 			t.Fatal(w.Code, w.Body.String())
 		}
 		if want == 200 {
-			var s routing.Status
-			if json.Unmarshal(w.Body.Bytes(), &s) != nil || s.Writer != p.Status().Writer || s.Generation != p.Status().Generation {
+			var s struct {
+				routing.Status
+				Forced bool `json:"forced"`
+			}
+			if json.Unmarshal(w.Body.Bytes(), &s) != nil || s.Writer != p.Status().Writer || s.Generation != p.Status().Generation || s.Forced != (path == "/reload?force=true") {
 				t.Fatal(w.Body.String())
 			}
 		}
+		if want == 409 && !strings.Contains(w.Body.String(), `"check":"retryable_writes"`) {
+			t.Fatal(w.Body.String())
+		}
+	}
+	call := func(method, token string, want int) {
+		t.Helper()
+		request(method, token, "/reload", want)
 	}
 	const token = "test-only-bearer-token"
 	call("POST", token, 404)
@@ -102,12 +112,32 @@ targets:
 		t.Fatal("failed reload changed routes")
 	}
 	targets[1].Writable = canWrite
-	call("POST", token, 200)
+	// No scanner goroutine in this fixture. Pending notifications must be
+	// visible to normal reloads and must never stall an explicit override.
+	release := p.ObserveSafety(routing.RetryableWrites)
+	const forced = "/reload?force=true"
+	call("POST", token, 409)
+	request("POST", token, "/reload?force=false", 409)
+	request("POST", "wrong-token", forced, 401)
+	request("GET", token, forced, 405)
+	for _, query := range []string{"force", "force=1", "force=false&force=true", "other=true"} {
+		request("POST", token, "/reload?"+query, 400)
+	}
+	if st := p.Status(); !st.SafetyScan.Blocked || st.SafetyScan.Checks["retryable_writes"] != 1 || st.Generation != 2 || st.Writer != "old" {
+		t.Fatal(st)
+	}
+	targets[1].Writable = nil
+	request("POST", token, forced, 503)
+	targets[1].Writable = canWrite
+	request("POST", token, forced, 200)
+	call("POST", token, 409) // force is per request and never clears observations.
+	release()
 	if st := p.Status(); st.Writer != "new" || st.Delay != 0 || st.Generation != 3 || p.Read() != 1 {
 		t.Fatal(st)
 	}
 	write(text) // even a priority-based attempt to go back to forward is rejected
 	call("POST", token, 400)
+	request("POST", token, forced, 400)
 	if p.Writer() != 1 {
 		t.Fatal("promoted forward")
 	}

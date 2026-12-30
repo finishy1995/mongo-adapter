@@ -206,6 +206,7 @@ func FuzzDecodeCommand(f *testing.F) {
 	f.Add(OP_KILL_CURSORS, binary.LittleEndian.AppendUint64(binary.LittleEndian.AppendUint32(make([]byte, 4), 1), 42))
 	f.Fuzz(func(t *testing.T, op int32, body []byte) {
 		packet := frame(op, body)
+		InspectLiveCommand(packet)
 		if c, ok := InspectCommand(packet); ok {
 			if c.Name == "killCursors" {
 				c.SplitKills(packet, func(id int64) bool { return id == 42 })
