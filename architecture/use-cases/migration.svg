@@ -82,19 +82,23 @@
     <text x="982" y="461" class="name teal">新库 · upgraded</text>
   </g>
 
-  <!-- Operator workflow, including the external fence. -->
-  <path d="M34 508H1086" stroke="#bed5d5" stroke-width="3"/>
+  <!-- Applications can keep using the adapter or return to direct connections. -->
+  <path d="M110 508H830" stroke="#bed5d5" stroke-width="3"/>
+  <path d="M830 508H1010" stroke="#819ec7" stroke-width="3" stroke-dasharray="8 6"/>
   <g text-anchor="middle">
     <g fill="#006e62">
-      <circle cx="121" cy="508" r="17"/><circle cx="335" cy="508" r="17"/><circle cx="549" cy="508" r="17"/>
-      <circle cx="763" cy="508" r="17"/><circle cx="977" cy="508" r="17"/>
+      <circle cx="110" cy="508" r="17"/><circle cx="290" cy="508" r="17"/><circle cx="470" cy="508" r="17"/>
+      <circle cx="650" cy="508" r="17"/><circle cx="830" cy="508" r="17"/>
     </g>
-    <text x="121" y="515" class="white">1</text><text x="335" y="515" class="white">2</text>
-    <text x="549" y="515" class="white">3</text><text x="763" y="515" class="white">4</text><text x="977" y="515" class="white">5</text>
-    <text x="121" y="558">启动数据同步</text><text x="121" y="586" class="sub">Start replication</text>
-    <text x="335" y="558">应用分批接入</text><text x="335" y="586" class="sub">Connect in batches</text>
-    <text x="549" y="558">查兼容性、试读</text><text x="549" y="586" class="sub">Check and test reads</text>
-    <text x="763" y="558">核对位点、切换</text><text x="763" y="586" class="sub">Verify and switch</text>
-    <text x="977" y="558">反向同步、验收</text><text x="977" y="586" class="sub">Reverse CDC and verify</text>
+    <circle cx="1010" cy="508" r="16" fill="#fff" stroke="#3262bb" stroke-width="2"/>
+    <text x="110" y="515" class="white">1</text><text x="290" y="515" class="white">2</text>
+    <text x="470" y="515" class="white">3</text><text x="650" y="515" class="white">4</text>
+    <text x="830" y="515" class="white">5</text><text x="1010" y="515" class="blue">6</text>
+    <text x="110" y="558">启动数据同步</text><text x="110" y="586" class="sub">Start replication</text>
+    <text x="290" y="558">应用分批接入</text><text x="290" y="586" class="sub">Connect in batches</text>
+    <text x="470" y="558">查兼容性、试读</text><text x="470" y="586" class="sub">Check and test reads</text>
+    <text x="650" y="558">核对位点、切换</text><text x="650" y="586" class="sub">Verify and switch</text>
+    <text x="830" y="558">反向同步、验收</text><text x="830" y="586" class="sub">Reverse CDC, verify</text>
+    <text x="1010" y="558" class="blue">直连新库（可选）</text><text x="1010" y="586" class="sub">Go direct (optional)</text>
   </g>
 </svg>

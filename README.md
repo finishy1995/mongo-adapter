@@ -49,7 +49,7 @@ Check replication progress and key business records at every stage, including cu
 Figure 02B shows the default 100 ms [switch window](#what-happens-to-a-write-during-the-switch) for a single adapter. You can adjust it with `switch-delay`. Check your replication tool separately to confirm that the new database has caught up.
 
 <details>
-<summary>Show the five illustrated steps from initial sync to rollback</summary>
+<summary>Show the six illustrated migration steps (step 6 is optional)</summary>
 
 **Step 1. Synchronize the databases**
 
@@ -94,6 +94,16 @@ Each adapter can hold only the requests it receives. Once the full copy is compl
 Verify the data, coordinate stopping the old-to-new stream and record the new database's position before it receives application writes. Start reverse CDC from that position. Once you confirm that it will capture every new write, release traffic. Check key records such as orders, error rates and latency.
 
 To roll back, hold incoming writes again and drain writes on the new database. Confirm that the old database has caught up and verify its data. Set `write-target` back to `legacy`, call `POST /reload` and verify every adapter. Stop reverse CDC before resuming writes.
+
+**Step 6 (optional). Connect directly to the new database in batches and retire the adapter**
+
+![App A connects directly to the new database while App B still reaches it through the adapter. Once all applications connect directly and old connections drain, stop the adapter.](architecture/use-cases/migration-6-direct.svg)
+
+Once the new database passes validation in step 5, you can keep using the adapter or move applications to direct connections at any time. As in step 2, change MongoDB connection strings (URIs) in batches. This time, replace the adapter address with the new database address.
+
+First check that each application's driver, TLS settings and credentials support direct access. Test reads and writes after each batch. If anything goes wrong, point just that batch back to the adapter. **You can shut down the adapter once all applications connect directly, old connections have closed and outstanding requests have finished.**
+
+Direct connections do not follow writer changes made through `POST /reload`. If you need to switch back to the old database, include those applications in the rollback procedure in step 5.
 
 **Bypassing the adapter at any stage.** Test direct connectivity, driver compatibility and authentication ahead of time. If the adapter fails, point the application's connection string at the current writer. If the active writer is uncertain during cutover, pause writes and verify it first. Switching directly to the old database after the new one has accepted writes can leave recent data behind.
 
@@ -357,6 +367,7 @@ For a version upgrade or migration between deployments, keep the application onl
    ```
 
 5. **Reverse replication, release writes and validate.** Confirm that all instances use the new writer and that the old one no longer accepts application writes. Verify the data, coordinate stopping the original stream and start reverse CDC from the pre-release position on the new database. Avoid replication loops. Resume traffic and check application errors, tail latency and key records. Retain the old database for outstanding cursors. Before rolling back, repeat the handoff and verify that the old database has caught up and can accept writes.
+6. **Move to direct connections (optional).** Update application URIs and replace connection pools in batches. Verify reads and writes. Stop the adapter once all applications and scheduled jobs connect directly and the adapter has no remaining client connections or outstanding requests.
 
 ### What happens to a write during the switch
 

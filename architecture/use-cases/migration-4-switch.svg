@@ -25,7 +25,7 @@
     <marker id="purple" markerWidth="5" markerHeight="5" refX="4" refY="2.5" orient="auto"><path d="M0 0 5 2.5 0 5Z" fill="#71449f"/></marker>
   </defs>
   <rect width="1120" height="584" fill="#fff"/>
-  <text x="34" y="49" class="name teal">04 / 05</text>
+  <text x="34" y="49" class="name teal">04 / 06</text>
   <text x="155" y="50" class="heading">由 adapter 切换写入目标</text>
   <text x="1086" y="49" text-anchor="end" class="name teal">Switch writes through the adapter</text>
   <path d="M34 75H1086" stroke="#d6e2eb" stroke-width="2"/>

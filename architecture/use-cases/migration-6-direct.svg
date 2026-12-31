@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 546" width="1120" height="546" role="img" aria-labelledby="title desc">
+  <title id="title">分批直连新库（可选） · Connect directly in batches (optional)</title>
+  <desc id="desc">应用 A 先直连新库，应用 B 暂时通过 adapter 访问同一个新库。全部应用完成直连并排空旧连接后，关闭 adapter。 App A connects directly while B still uses the adapter. Both reach the same writer. Stop the adapter after all applications have switched and old connections have drained.</desc>
+  <style>text { font-family: Arial, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif }</style>
+  <defs>
+    <g id="database" fill="none" stroke="currentColor" stroke-width="3"><path d="M-24-16v32a24 8 0 0 0 48 0v-32"/><ellipse cy="-16" rx="24" ry="8"/><path d="M-24 0a24 8 0 0 0 48 0"/></g>
+    <g id="app" fill="none" stroke="currentColor" stroke-width="3" stroke-linejoin="round"><rect x="-24" y="-20" width="48" height="35" rx="4"/><path d="M-24-10H24M-12 22H12M0 15V22M-14-2l5 5-5 5m11 0H9"/></g>
+    <marker id="teal" markerUnits="userSpaceOnUse" markerWidth="13" markerHeight="13" refX="12" refY="6.5" orient="auto"><path d="M0 0 13 6.5 0 13Z" fill="#007968"/></marker>
+    <marker id="ink" markerUnits="userSpaceOnUse" markerWidth="13" markerHeight="13" refX="12" refY="6.5" orient="auto"><path d="M0 0 13 6.5 0 13Z" fill="#405e73"/></marker>
+  </defs>
+  <rect width="1120" height="546" fill="#fff"/>
+  <text x="34" y="49" text-anchor="start" fill="#007968" font-size="23" font-weight="bold">06 / 06</text>
+  <text x="155" y="50" text-anchor="start" fill="#142f45" font-size="28" font-weight="bold">分批直连新库（可选）</text>
+  <text x="1086" y="49" text-anchor="end" fill="#007968" font-size="23" font-weight="bold">Connect directly in batches (optional)</text>
+  <path d="M34 75H1086" stroke="#d6e2eb" stroke-width="2"/>
+  <rect x="34" y="105" width="246" height="102" rx="13" stroke-width="2" fill="#f3f6f9" stroke="#bdcbd6"/>
+  <use href="#app" x="78" y="156" color="#405e73"/>
+  <text x="191" y="151" text-anchor="middle" fill="#405e73" font-size="24" font-weight="bold">应用 A</text>
+  <text x="191" y="181" text-anchor="middle" fill="#42596b" font-size="19">App A</text>
+  <rect x="34" y="243" width="246" height="102" rx="13" stroke-width="2" fill="#f3f6f9" stroke="#bdcbd6"/>
+  <use href="#app" x="78" y="294" color="#405e73"/>
+  <text x="191" y="289" text-anchor="middle" fill="#405e73" font-size="24" font-weight="bold">应用 B</text>
+  <text x="191" y="319" text-anchor="middle" fill="#42596b" font-size="19">App B</text>
+  <rect x="840" y="174" width="246" height="102" rx="13" stroke-width="2" fill="#ebfaf6" stroke="#8dcfc6"/>
+  <use href="#database" x="884" y="225" color="#007968"/>
+  <text x="997" y="220" text-anchor="middle" fill="#007968" font-size="24" font-weight="bold">新库 · 读写</text>
+  <text x="997" y="250" text-anchor="middle" fill="#42596b" font-size="19">New · Read/write</text>
+
+  <!-- During the transition both paths lead to the same writer. -->
+  <g text-anchor="middle">
+    <path d="M281 156H750Q768 156 768 174V182Q768 200 786 200H836" stroke="#007968" stroke-width="3.5" fill="none" marker-end="url(#teal)"/>
+    <text x="515" y="143" fill="#007968" font-size="21" font-weight="bold">已改用新库 URI</text>
+    <text x="515" y="186" fill="#007968" font-size="19">Direct connection</text>
+    <rect x="425" y="243" width="270" height="102" rx="13" fill="#13354a"/>
+    <text x="560" y="289" fill="#fff" font-size="24" font-weight="bold">mongo-adapter</text>
+    <text x="560" y="319" fill="#83e7d5" font-size="19">write-target: upgraded</text>
+    <path d="M281 294H421" stroke="#405e73" stroke-width="3.5" marker-end="url(#ink)"/>
+    <text x="353" y="281" fill="#405e73" font-size="20" font-weight="bold">暂时保留</text>
+    <text x="353" y="324" fill="#405e73" font-size="18">Via adapter</text>
+    <path d="M696 294H750Q768 294 768 276V268Q768 250 786 250H836" stroke="#007968" stroke-width="3.5" fill="none" marker-end="url(#teal)"/>
+  </g>
+  <!-- Final state after the last connection pool has drained. -->
+  <path d="M34 374H1086" stroke="#d6e2eb" stroke-width="2"/>
+  <g text-anchor="middle">
+    <rect x="34" y="408" width="246" height="102" rx="13" stroke-width="2" fill="#ebfaf6" stroke="#8dcfc6"/>
+    <use href="#app" x="78" y="459" color="#007968"/>
+    <text x="191" y="454" fill="#007968" font-size="24" font-weight="bold">全部应用</text>
+    <text x="191" y="484" fill="#42596b" font-size="19">All applications</text>
+    <path d="M281 459H836" stroke="#007968" stroke-width="3.5" marker-end="url(#teal)"/>
+    <text x="560" y="441" fill="#007968" font-size="21" font-weight="bold">全部直连，旧连接排空后关闭 adapter</text>
+    <text x="560" y="492" fill="#007968" font-size="18">Stop the adapter once its connections have drained</text>
+  </g>
+  <rect x="840" y="408" width="246" height="102" rx="13" stroke-width="2" fill="#ebfaf6" stroke="#8dcfc6"/>
+  <use href="#database" x="884" y="459" color="#007968"/>
+  <text x="997" y="454" text-anchor="middle" fill="#007968" font-size="24" font-weight="bold">新库 · 读写</text>
+  <text x="997" y="484" text-anchor="middle" fill="#42596b" font-size="19">New · Read/write</text>
+</svg>

@@ -8,7 +8,7 @@
     <marker id="purple" markerUnits="userSpaceOnUse" markerWidth="13" markerHeight="13" refX="12" refY="6.5" orient="auto"><path d="M0 0 13 6.5 0 13Z" fill="#71449f"/></marker>
   </defs>
   <rect width="1120" height="376" fill="#fff"/>
-  <text x="34" y="49" text-anchor="start" fill="#007968" font-size="23" font-weight="bold">01 / 05</text>
+  <text x="34" y="49" text-anchor="start" fill="#007968" font-size="23" font-weight="bold">01 / 06</text>
   <text x="155" y="50" text-anchor="start" fill="#142f45" font-size="28" font-weight="bold">先复制数据，再持续同步</text>
   <text x="1086" y="49" text-anchor="end" fill="#007968" font-size="23" font-weight="bold">Copy data and keep changes flowing</text>
   <path d="M34 75H1086" stroke="#d6e2eb" stroke-width="2"/>

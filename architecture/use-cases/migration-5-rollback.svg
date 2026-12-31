@@ -10,7 +10,7 @@
     <marker id="ink" markerUnits="userSpaceOnUse" markerWidth="13" markerHeight="13" refX="12" refY="6.5" orient="auto"><path d="M0 0 13 6.5 0 13Z" fill="#405e73"/></marker>
   </defs>
   <rect width="1120" height="376" fill="#fff"/>
-  <text x="34" y="49" text-anchor="start" fill="#007968" font-size="23" font-weight="bold">05 / 05</text>
+  <text x="34" y="49" text-anchor="start" fill="#007968" font-size="23" font-weight="bold">05 / 06</text>
   <text x="155" y="50" text-anchor="start" fill="#142f45" font-size="28" font-weight="bold">验收新库，保留回切能力</text>
   <text x="1086" y="49" text-anchor="end" fill="#007968" font-size="23" font-weight="bold">Validate the new writer and prepare for rollback</text>
   <path d="M34 75H1086" stroke="#d6e2eb" stroke-width="2"/>
