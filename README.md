@@ -79,11 +79,13 @@ Read-only queries leave data unchanged but can return stale results. If problems
 
 **Step 4. Keep CDC running while switching writes**
 
-![Keep CDC running from old to new. Hold new writes, drain outstanding writes, check the final replication position, reload and verify each adapter.](architecture/use-cases/migration-4-switch.svg)
+![Applications stay connected to mongo-adapter. It holds new writes, drains old writes and rechecks the new primary. It switches writers only if checks pass. External CDC continues.](architecture/use-cases/migration-4-switch.svg)
 
-Once the full copy is complete, replication can keep up and compatibility issues are resolved, follow the [cutover checklist](#live-writer-change). Hold incoming writes across all applications, block bypass writers and wait until the last write to the old database reaches the new one.
+**The application keeps the same address while mongo-adapter switches the writer.** During a normal switch window, the adapter holds incoming writes, waits for writes already sent to the old database to finish and rechecks the new primary. If the checks pass, it directs subsequent writes to the new database when the window closes. Otherwise, it keeps the old writer.
 
-**Keep CDC running from old to new throughout the switch.** Change `write-target` to `upgraded`, set every `read-percent` to `0` and call `POST /reload`. New reads now follow the writer. Check `GET /status` on every adapter before changing the replication direction.
+Each adapter can hold only the requests it receives. Once the full copy is complete, replication can keep up and compatibility issues are resolved, follow the [cutover checklist](#live-writer-change). Hold incoming writes across all entry points and block bypass writers. Use the replication tool to confirm that the last write to the old database has reached the new one.
+
+**Keep CDC running from old to new throughout the switch.** Set `write-target` to the new database's target name, set `read-percent` to `0` for every target and call `POST /reload`. New reads and writes will switch to the new database together. Check `GET /status` on each adapter. Once all instances point to the new writer, change the replication direction in your synchronization tool.
 
 **Step 5. Reverse replication, validate and prepare for rollback**
 

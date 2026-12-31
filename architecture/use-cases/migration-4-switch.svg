@@ -1,46 +1,108 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 400" width="1120" height="400" role="img" aria-labelledby="title desc">
-  <title id="title">确认追平后切换写库 · Verify catch-up and switch the writer</title>
-  <desc id="desc">Keep CDC running between old and new until the handoff is verified. Hold new writes, drain old writes, verify replication, reload the route and check all adapters.</desc>
-  <style>text { font-family: Arial, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif }</style>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 584" width="1120" height="584" role="img" aria-labelledby="title desc">
+  <title id="title">由 adapter 切换写入目标 · Switch writes through the adapter</title>
+  <desc id="desc">应用地址不变。普通切换时，adapter 暂存新写入，等待旧写完成并复查新库主节点。检查通过后切到新库，失败则保留旧库。外部工具持续同步并提供复制进度。 The application keeps the same endpoint. During a normal reload the adapter holds incoming writes, drains outstanding writes and rechecks the new primary. It switches writers only if checks pass. External CDC continues independently.</desc>
+  <style>
+    text { font-family: Arial, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; font-size: 20px; fill: #142f45 }
+    .heading { font-size: 28px; font-weight: bold }
+    .name { font-size: 23px; font-weight: bold }
+    .sub { font-size: 18px; fill: #405e73 }
+    .code { font-family: Menlo, Consolas, monospace; font-size: 17px }
+    .blue { fill: #2859ac }
+    .teal { fill: #007968 }
+    .purple { fill: #71449f }
+    .white { fill: #fff }
+    .mint { fill: #83e7d5 }
+  </style>
   <defs>
-    <g id="database" fill="none" stroke="currentColor" stroke-width="3"><path d="M-24-16v32a24 8 0 0 0 48 0v-32"/><ellipse cy="-16" rx="24" ry="8"/><path d="M-24 0a24 8 0 0 0 48 0"/></g>
-    <marker id="purple" markerUnits="userSpaceOnUse" markerWidth="13" markerHeight="13" refX="12" refY="6.5" orient="auto"><path d="M0 0 13 6.5 0 13Z" fill="#71449f"/></marker>
+    <g id="database" fill="none" stroke="currentColor" stroke-width="3">
+      <path d="M-24-16v32a24 8 0 0 0 48 0v-32"/>
+      <ellipse cy="-16" rx="24" ry="8"/>
+      <path d="M-24 0a24 8 0 0 0 48 0"/>
+    </g>
+    <marker id="ink" markerWidth="5" markerHeight="5" refX="4" refY="2.5" orient="auto"><path d="M0 0 5 2.5 0 5Z" fill="#405e73"/></marker>
+    <marker id="blue" markerWidth="5" markerHeight="5" refX="4" refY="2.5" orient="auto"><path d="M0 0 5 2.5 0 5Z" fill="#2859ac"/></marker>
+    <marker id="teal" markerWidth="5" markerHeight="5" refX="4" refY="2.5" orient="auto"><path d="M0 0 5 2.5 0 5Z" fill="#007968"/></marker>
+    <marker id="purple" markerWidth="5" markerHeight="5" refX="4" refY="2.5" orient="auto"><path d="M0 0 5 2.5 0 5Z" fill="#71449f"/></marker>
   </defs>
-  <rect width="1120" height="400" fill="#fff"/>
-  <text x="34" y="49" text-anchor="start" fill="#007968" font-size="23" font-weight="bold">04 / 05</text>
-  <text x="155" y="50" text-anchor="start" fill="#142f45" font-size="28" font-weight="bold">确认追平后切换写库</text>
-  <text x="1086" y="49" text-anchor="end" fill="#007968" font-size="23" font-weight="bold">Verify catch-up and switch the writer</text>
+  <rect width="1120" height="584" fill="#fff"/>
+  <text x="34" y="49" class="name teal">04 / 05</text>
+  <text x="155" y="50" class="heading">由 adapter 切换写入目标</text>
+  <text x="1086" y="49" text-anchor="end" class="name teal">Switch writes through the adapter</text>
   <path d="M34 75H1086" stroke="#d6e2eb" stroke-width="2"/>
-  <rect x="34" y="104" width="246" height="102" rx="13" stroke-width="2" fill="#f1f6ff" stroke="#9fbde9"/>
-  <use href="#database" x="78" y="155" color="#2859ac"/>
-  <text x="191" y="150" text-anchor="middle" fill="#2859ac" font-size="24" font-weight="bold">旧库</text>
-  <text x="191" y="180" text-anchor="middle" fill="#42596b" font-size="19">Old database</text>
-  <rect x="840" y="104" width="246" height="102" rx="13" stroke-width="2" fill="#ebfaf6" stroke="#8dcfc6"/>
-  <use href="#database" x="884" y="155" color="#007968"/>
-  <text x="997" y="150" text-anchor="middle" fill="#007968" font-size="24" font-weight="bold">新库</text>
-  <text x="997" y="180" text-anchor="middle" fill="#42596b" font-size="19">New database</text>
-  <path d="M281 155H836" stroke="#71449f" stroke-width="3.5" fill="none" stroke-dasharray="9 6" marker-end="url(#purple)"/>
-  <text x="560" y="142" text-anchor="middle" fill="#71449f" font-size="20" font-weight="bold">切换期间保持同步</text>
-  <text x="560" y="185" text-anchor="middle" fill="#71449f" font-size="18">Keep CDC running through cutover</text>
-  <path d="M124 262H996" stroke="#c1d5dd" stroke-width="4"/>
-  <circle cx="124" cy="262" r="19" fill="#915015"/>
-  <text x="124" y="269" text-anchor="middle" fill="white" font-size="20" font-weight="bold">1</text>
-  <text x="124" y="321" text-anchor="middle" fill="#915015" font-size="22" font-weight="bold">暂存新写入</text>
-  <text x="124" y="352" text-anchor="middle" fill="#405e73" font-size="19">Hold new writes</text>
-  <circle cx="340" cy="262" r="19" fill="#2859ac"/>
-  <text x="340" y="269" text-anchor="middle" fill="white" font-size="20" font-weight="bold">2</text>
-  <text x="340" y="321" text-anchor="middle" fill="#2859ac" font-size="22" font-weight="bold">等旧写完成</text>
-  <text x="340" y="352" text-anchor="middle" fill="#405e73" font-size="19">Drain writes</text>
-  <circle cx="560" cy="262" r="19" fill="#71449f"/>
-  <text x="560" y="269" text-anchor="middle" fill="white" font-size="20" font-weight="bold">3</text>
-  <text x="560" y="321" text-anchor="middle" fill="#71449f" font-size="22" font-weight="bold">核对最终位点</text>
-  <text x="560" y="352" text-anchor="middle" fill="#405e73" font-size="19">Verify final position</text>
-  <circle cx="780" cy="262" r="19" fill="#007968"/>
-  <text x="780" y="269" text-anchor="middle" fill="white" font-size="20" font-weight="bold">4</text>
-  <text x="780" y="321" text-anchor="middle" fill="#007968" font-size="22" font-weight="bold">切换写库</text>
-  <text x="780" y="352" text-anchor="middle" fill="#405e73" font-size="19">POST /reload</text>
-  <circle cx="996" cy="262" r="19" fill="#007968"/>
-  <text x="996" y="269" text-anchor="middle" fill="white" font-size="20" font-weight="bold">5</text>
-  <text x="996" y="321" text-anchor="middle" fill="#007968" font-size="22" font-weight="bold">逐实例确认</text>
-  <text x="996" y="352" text-anchor="middle" fill="#405e73" font-size="19">GET /status</text>
+
+  <g text-anchor="middle">
+    <!-- The application endpoint stays fixed. Management requests use a separate listener. -->
+    <rect x="34" y="110" width="186" height="130" rx="13" stroke="#bdcbd6" stroke-width="2" fill="#f3f6f9"/>
+    <g fill="none" stroke="#405e73" stroke-width="3" stroke-linejoin="round">
+      <rect x="103" y="128" width="48" height="35" rx="4"/>
+      <path d="M103 138h48m-36 32h24m-12-7v7m-14-27 5 5-5 5m11 0h12"/>
+    </g>
+    <text x="127" y="201" class="name">业务应用</text>
+    <text x="127" y="226" class="sub">Application</text>
+    <path d="M221 175H390" stroke="#405e73" stroke-width="3" marker-end="url(#ink)"/>
+    <text x="306" y="159" font-weight="bold">地址不变</text>
+    <text x="306" y="205" class="sub">Same endpoint</text>
+
+    <rect x="34" y="302" width="186" height="130" rx="13" stroke="#bdcbd6" stroke-width="2" fill="#f3f6f9"/>
+    <g stroke="#405e73" stroke-width="3" fill="#fff">
+      <path d="M103 326h48m-48 12h48m-48 12h48"/>
+      <circle cx="116" cy="326" r="4"/><circle cx="137" cy="338" r="4"/><circle cx="122" cy="350" r="4"/>
+    </g>
+    <text x="127" y="391" class="name">运维人员</text>
+    <text x="127" y="417" class="sub">Operator</text>
+    <text x="306" y="310">发起切换</text>
+    <text x="306" y="334" class="code">POST /reload</text>
+    <path d="M221 347H390" stroke="#405e73" stroke-width="3" marker-end="url(#ink)"/>
+    <text x="306" y="388">逐实例核实</text>
+    <text x="306" y="412" class="code">GET /status</text>
+    <path d="M221 425H390" stroke="#405e73" stroke-width="3" marker-end="url(#ink)"/>
+
+    <!-- One adapter, normal reload with a nonzero switch window. -->
+    <rect x="394" y="102" width="322" height="338" rx="14" fill="#13354a"/>
+    <text x="555" y="143" class="heading white">mongo-adapter</text>
+    <path d="M419 162H691" stroke="#55758a" stroke-width="2"/>
+    <path d="M435 210V375" stroke="#83e7d5" stroke-width="2.5"/>
+    <g fill="#83e7d5">
+      <circle cx="435" cy="210" r="16"/><circle cx="435" cy="292" r="16"/><circle cx="435" cy="375" r="16"/>
+    </g>
+    <g font-weight="bold">
+      <text x="435" y="217">1</text><text x="435" y="299">2</text><text x="435" y="382">3</text>
+    </g>
+    <g text-anchor="start">
+      <text x="469" y="206" class="name white">暂存新写入</text>
+      <text x="469" y="233" class="sub mint">Hold incoming writes</text>
+      <text x="469" y="288" class="name white">等旧库写入完成</text>
+      <text x="469" y="315" class="sub mint">Drain in-flight writes</text>
+      <text x="469" y="371" class="name white">复查新库主节点</text>
+      <text x="469" y="398" class="sub mint">Recheck the new primary</text>
+    </g>
+
+    <!-- These routes are successive. Only one receives application writes. -->
+    <path d="M716 175H864" stroke="#2859ac" stroke-width="3.5" marker-end="url(#blue)"/>
+    <text x="791" y="159" class="blue" font-weight="bold">切换前</text>
+    <text x="791" y="204" class="blue">Before</text>
+    <rect x="868" y="124" width="218" height="102" rx="13" stroke="#9fbde9" stroke-width="2" fill="#f1f6ff"/>
+    <use href="#database" x="909" y="175" color="#2859ac"/>
+    <text x="1005" y="170" class="name blue">旧库</text>
+    <text x="1005" y="200" class="code blue">legacy</text>
+
+    <path d="M977 228V311" stroke="#71449f" stroke-width="3.5" stroke-dasharray="9 6" marker-end="url(#purple)"/>
+    <text x="955" y="263" text-anchor="end" class="purple" font-weight="bold">外部工具持续同步</text>
+    <text x="955" y="290" text-anchor="end" class="sub purple">External CDC stays on</text>
+
+    <path d="M716 367H864" stroke="#007968" stroke-width="3.5" marker-end="url(#teal)"/>
+    <text x="791" y="351" class="teal" font-weight="bold">切换成功后</text>
+    <text x="791" y="396" class="teal">After</text>
+    <rect x="868" y="316" width="218" height="102" rx="13" stroke="#8dcfc6" stroke-width="2" fill="#ebfaf6"/>
+    <use href="#database" x="909" y="367" color="#007968"/>
+    <text x="1005" y="362" class="name teal">新库</text>
+    <text x="1005" y="392" class="code teal">upgraded</text>
+  </g>
+  <path d="M34 465H1086" stroke="#d6e2eb" stroke-width="2"/>
+  <path d="M37 490V555" stroke="#007968" stroke-width="5"/>
+  <text x="56" y="513" class="teal" font-weight="bold">检查通过，窗口结束后切到新库</text>
+  <text x="56" y="543" class="sub">On success, switch writers at the end of the window.</text>
+  <path d="M575 490V555" stroke="#2859ac" stroke-width="5"/>
+  <text x="594" y="513" class="blue" font-weight="bold">检查失败，保留旧库作为写库</text>
+  <text x="594" y="543" class="sub">If a check fails, keep the old writer.</text>
 </svg>
