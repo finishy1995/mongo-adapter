@@ -32,6 +32,16 @@ mongo-adapter 把应用的读写请求转给 MongoDB 数据库。它可以帮老
 - **查询成功，结果却变了。** 例如从 [MongoDB 8.0](https://www.mongodb.com/docs/manual/release-notes/8.0-compatibility/) 开始，查询 `null` 不再匹配旧数据中的 `undefined` 值，同一张报表可能少算几笔。
 - **迁移要求零停机。** 复制数据期间，旧库还在接收新订单。切换时既要确保新库收到了最后一笔订单，又要避免所有应用同时改地址、重启。
 
+**不用 adapter，通常怎么迁移？**
+
+1. **停写后导出、恢复。** 暂停业务写入，用 [`mongodump` 和 `mongorestore`](https://www.mongodb.com/docs/atlas/architecture/current/migration/) 把数据从旧库搬到新库，核对后再恢复写入。整个过程都要停写，数据量很大、停机窗口又短时，几乎不可行。
+2. **只用同步工具。** 能接受短暂停写时，通常优先考虑这种方式。用 [MongoShake](https://github.com/alibaba/MongoShake) 等工具在旧库正常服务时复制存量数据、持续同步增量。最后[暂停写入，确认追平](https://www.mongodb.com/docs/mongosync/current/reference/cutover-process/)，再把应用切到新库，停机时间更可控。
+3. **应用双写，配合同步工具。** 改造业务代码，让应用把新数据同时写到两边，用工具补齐历史数据。处理得当可以[不停服迁移](https://stripe.com/blog/online-migrations)，难点是保证两边数据一致。例如，同一笔订单只在一个库写成功时，要能补写，又要避免重试生成重复订单。
+
+![三种迁移方式的停写时间对比。离线导出和恢复期间一直停写，单独使用同步工具只在最后切换时停写，应用双写配合同步工具可以全程保持写入。](architecture/use-cases/migration-options.svg)
+
+**只要涉及 MongoDB 版本升级，无论是否使用 adapter，都要校验版本差异。** 先确认驱动和迁移工具支持新旧版本，再用相同的业务数据和请求核对两边的查询结果、写入行为和错误处理。
+
 **用 adapter 分步迁移，提前演练每一步的回退方案**
 
 mongo-adapter 可以同时连接多个 MongoDB 集群，每个集群都是一个目标（target）。**同一时间只有一个目标接收业务写入，其他目标都可以按比例分担读请求。** 迁移时，可以先用 [MongoShake](https://github.com/alibaba/MongoShake) 等外部工具把数据从旧库同步到新库。旧库继续处理全部读写，应用可以分批接入 adapter。

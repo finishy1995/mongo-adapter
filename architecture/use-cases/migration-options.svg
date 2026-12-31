@@ -1,0 +1,91 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 568" width="1120" height="568" role="img" aria-labelledby="title desc">
+  <title id="title">不用 adapter 的三种迁移方式 · Migration without an adapter</title>
+  <desc id="desc">离线导出和恢复期间暂停写入。持续同步可把停写集中在最后切换时。应用双写配合同步工具有机会全程不停写。 Offline migration pauses writes during the copy. Continuous replication limits the pause to cutover. Application dual writes and a backfill can keep writes available. Durations are illustrative.</desc>
+  <style>
+    text { font-family: Arial, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; font-size: 21px; fill: #142f45 }
+    .title { font-size: 28px; font-weight: bold }
+    .name { font-size: 23px; font-weight: bold }
+    .sub { font-size: 18px; fill: #405e73 }
+    .teal { fill: #007968 }
+    .blue { fill: #2859ac }
+    .amber { fill: #8a4706 }
+    .code { font-family: Menlo, Consolas, monospace; font-size: 18px }
+  </style>
+  <defs>
+    <g id="pause" fill="#99510b"><rect width="5" height="17" rx="1"/><rect x="9" width="5" height="17" rx="1"/></g>
+    <path id="play" d="M0 0 14 8.5 0 17Z" fill="#2859ac"/>
+    <path id="done" d="M0 8 6 14 18 1" fill="none" stroke="#007968" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+  </defs>
+  <rect width="1120" height="568" fill="#fff"/>
+  <text x="34" y="50" class="name teal">02</text>
+  <text x="116" y="50" class="title">不用 adapter 的三种迁移方式</text>
+  <text x="1086" y="49" text-anchor="end" class="name teal">Migration without an adapter</text>
+  <path d="M34 75H1086" stroke="#d6e2eb" stroke-width="2"/>
+
+  <use href="#play" x="259" y="102"/>
+  <text x="284" y="118" class="sub blue">持续写入 · Writes continue</text>
+  <use href="#pause" x="577" y="102"/>
+  <text x="602" y="118" class="sub amber">暂停写入 · Writes paused</text>
+  <use href="#done" x="891" y="103"/>
+  <text x="920" y="118" class="sub teal">新库 · New writer</text>
+
+  <!-- The common right column marks the application writing only to the new database. -->
+  <g fill="#ebfaf6" stroke="#8dcfc6" stroke-width="1.8">
+    <rect x="870" y="149" width="216" height="94" rx="12"/>
+    <rect x="870" y="267" width="216" height="94" rx="12"/>
+    <rect x="870" y="385" width="216" height="94" rx="12"/>
+  </g>
+  <g text-anchor="middle">
+    <use href="#done" x="907" y="172"/>
+    <text x="992" y="187" class="teal" font-weight="bold">新库接管</text>
+    <text x="978" y="218" class="sub teal">New writer</text>
+    <use href="#done" x="907" y="290"/>
+    <text x="992" y="305" class="teal" font-weight="bold">新库接管</text>
+    <text x="978" y="336" class="sub teal">New writer</text>
+    <use href="#done" x="907" y="408"/>
+    <text x="992" y="423" class="teal" font-weight="bold">新库接管</text>
+    <text x="978" y="454" class="sub teal">New writer</text>
+  </g>
+
+  <text x="34" y="186" class="name">离线导出、恢复</text>
+  <text x="34" y="218" class="sub">Dump and restore</text>
+  <rect x="248" y="149" width="610" height="94" rx="12" fill="#fff1d8" stroke="#e5ba81" stroke-width="1.8"/>
+  <use href="#pause" x="267" y="187"/>
+  <path d="M466 166V226M662 166V226" stroke="#e5ba81" stroke-width="2"/>
+  <g text-anchor="middle">
+    <text x="376" y="187" class="amber" font-weight="bold">导出旧库</text>
+    <text x="376" y="218" class="code amber">mongodump</text>
+    <text x="564" y="187" class="amber" font-weight="bold">恢复到新库</text>
+    <text x="564" y="218" class="code amber">mongorestore</text>
+    <text x="760" y="187" class="amber" font-weight="bold">核对并切换</text>
+    <text x="760" y="218" class="sub amber">Verify and switch</text>
+  </g>
+
+  <text x="34" y="304" class="name">只用同步工具</text>
+  <text x="34" y="336" class="sub">Replication only</text>
+  <rect x="248" y="267" width="361" height="94" rx="12" fill="#f1f6ff" stroke="#9fbde9" stroke-width="1.8"/>
+  <rect x="621" y="267" width="237" height="94" rx="12" fill="#fff1d8" stroke="#e5ba81" stroke-width="1.8"/>
+  <use href="#play" x="267" y="305"/>
+  <use href="#pause" x="638" y="305"/>
+  <g text-anchor="middle">
+    <text x="445" y="305" class="blue" font-weight="bold">全量复制、持续同步</text>
+    <text x="445" y="336" class="sub blue">Copy and replicate changes</text>
+    <text x="753" y="305" class="amber" font-weight="bold">追平并切换</text>
+    <text x="753" y="336" class="sub amber">Catch up and switch</text>
+  </g>
+
+  <text x="34" y="422" class="name">应用双写 + 同步</text>
+  <text x="34" y="454" class="sub">Dual writes + sync</text>
+  <rect x="248" y="385" width="610" height="94" rx="12" fill="#f1f6ff" stroke="#9fbde9" stroke-width="1.8"/>
+  <use href="#play" x="267" y="423"/>
+  <path d="M609 402V462" stroke="#9fbde9" stroke-width="2"/>
+  <g text-anchor="middle">
+    <text x="445" y="423" class="blue" font-weight="bold">应用双写，工具补齐历史数据</text>
+    <text x="445" y="454" class="sub blue">Dual writes and backfill</text>
+    <text x="734" y="423" class="blue" font-weight="bold">核对后停写旧库</text>
+    <text x="734" y="454" class="sub blue">Verify, end dual writes</text>
+  </g>
+  <path d="M34 504H1086" stroke="#d6e2eb" stroke-width="2"/>
+  <text x="34" y="543" class="sub">时间仅作示意，实际停写时长取决于数据量、同步进度和切换方式。</text>
+  <text x="1086" y="543" text-anchor="end" class="sub">Illustrative timing only. Durations vary.</text>
+</svg>

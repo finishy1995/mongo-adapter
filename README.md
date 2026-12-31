@@ -32,6 +32,16 @@ The diagram shows the adapter on the same machine as the application. You can al
 - **A query still runs but returns different results.** Starting in [MongoDB 8.0](https://www.mongodb.com/docs/manual/release-notes/8.0-compatibility/), equality checks for `null` no longer match legacy `undefined` values. The same report can now count fewer orders.
 - **The migration needs zero downtime.** Orders keep arriving while the data is being copied. The new database must receive the last order, and applications need to keep running without a coordinated restart.
 
+**How can you migrate without the adapter?**
+
+1. **Offline dump and restore.** Pause writes, move the data with [`mongodump` and `mongorestore`](https://www.mongodb.com/docs/atlas/architecture/current/migration/), then verify the new database before resuming writes. The pause covers the entire operation, which can make this impractical for large datasets with short maintenance windows.
+2. **Replication alone.** This is a common first choice when a brief write pause is acceptable. A tool such as [MongoShake](https://github.com/alibaba/MongoShake) copies existing data and replicates changes while the old database stays online. At cutover, [pause writes and verify catch-up](https://www.mongodb.com/docs/mongosync/current/reference/cutover-process/) before redirecting applications. This makes downtime easier to control.
+3. **Application dual writes plus a backfill.** Change the application to write new data to both databases while a tool copies historical data. This can allow a [migration without downtime](https://stripe.com/blog/online-migrations), but keeping both copies consistent takes care. If an order reaches only one database, for example, the application must complete the missing write without creating a duplicate on retry.
+
+![Write availability during migration. Offline dump and restore pauses writes throughout. Replication alone pauses writes at cutover. Dual writes with a backfill can keep writes available throughout.](architecture/use-cases/migration-options.svg)
+
+**Every MongoDB version upgrade requires compatibility checks, with or without the adapter.** Confirm that the driver and migration tool support both versions. Run the same requests against matching data and compare query results, write behavior and error handling.
+
 **Migrate in stages with the adapter and rehearse rollback for each step**
 
 mongo-adapter can connect to several MongoDB deployments, called targets. **Only one target receives application writes at a time. Any other target can serve a share of reads.** During a migration, use an external tool such as [MongoShake](https://github.com/alibaba/MongoShake) to synchronize the data. Keep reads and writes on the old database as you move applications to the adapter in batches.
