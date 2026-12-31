@@ -27,15 +27,20 @@ The diagram shows the adapter on the same machine as the application. You can al
 
 ### Version upgrades and database migrations
 
+- **Changing the production database feels too risky.** When several applications share a database, an upgrade or migration can disrupt all of them. If something goes wrong, can you roll back quickly without losing recent writes?
 - **Which code needs to change?** Release notes describe what changed, but tracking down the affected applications and queries can take time.
 - **A query still runs but returns different results.** Starting in [MongoDB 8.0](https://www.mongodb.com/docs/manual/release-notes/8.0-compatibility/), equality checks for `null` no longer match legacy `undefined` values. The same report can now count fewer orders.
 - **The migration needs zero downtime.** Orders keep arriving while the data is being copied. The new database must receive the last order, and applications need to keep running without a coordinated restart.
 
-**Use the adapter to test reads before switching writes**
+**Migrate in stages with the adapter and rehearse rollback for each step**
 
 mongo-adapter can connect to several MongoDB deployments, called targets. **Only one target receives application writes at a time. Any other target can serve a share of reads.** During a migration, use an external tool such as [MongoShake](https://github.com/alibaba/MongoShake) to synchronize the data. Keep reads and writes on the old database as you move applications to the adapter in batches.
 
 Use [`GET /compatibility`](#safety-scan) to identify databases, collections and commands that a version change might affect, then review the corresponding application code. Once the new database catches up, try a small share of real queries there before [switching writes online](#live-writer-change). Applications keep the same address throughout the trial and cutover.
+
+If initial replication stalls, the old database keeps serving traffic. If a batch of applications has trouble connecting through the adapter, restore their direct connections. If trial reads fail, route all new queries back to the old database. **Once the new database accepts writes, use reverse replication to bring the old one up to date and verify its data before switching back.**
+
+Check replication progress and key business records at every stage, including cutover and rollback, to help keep services available and bring both databases into agreement.
 
 ![The application keeps the same address while an external tool copies data. The adapter sends writes to the old database before cutover and the new one afterward.](architecture/use-cases/migration.svg)
 
