@@ -31,7 +31,7 @@ mongo-adapter 可以转换这些旧式请求，并独立配置数据库侧的 TL
 - **查询成功，结果却变了。** 例如从 [MongoDB 8.0](https://www.mongodb.com/docs/manual/release-notes/8.0-compatibility/) 开始，查询 `null` 不再匹配旧数据中的 `undefined` 值，同一张报表可能少算几笔。
 - **迁移要求零停机。** 复制数据期间，旧库还在接收新订单。切换时既要确保新库收到了最后一笔订单，又要避免所有应用同时改地址、重启。
 
-先让业务请求经过 mongo-adapter，通过 [`GET /compatibility`](#安全扫描) 查看可能受影响的库、集合和命令，再回到代码里核对。迁移时，先用外部工具同步数据，确认追平后再[在线切换写库](#在线切换写库)。应用的连接地址始终不变。
+先让业务请求经过 mongo-adapter，通过 [`GET /compatibility`](#安全扫描) 查看可能受影响的库、集合和命令，再回到代码里核对。迁移时，先用 [MongoShake](https://github.com/alibaba/MongoShake) 等外部工具同步数据，确认追平后再[在线切换写库](#在线切换写库)。应用的连接地址始终不变。
 
 ### 读扩容与灾备演练
 

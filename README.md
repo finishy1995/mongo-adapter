@@ -31,7 +31,7 @@ mongo-adapter translates these legacy requests and lets you configure TLS and th
 - **A query still runs but returns different results.** Starting in [MongoDB 8.0](https://www.mongodb.com/docs/manual/release-notes/8.0-compatibility/), equality checks for `null` no longer match legacy `undefined` values. The same report can now count fewer orders.
 - **The migration needs zero downtime.** Orders keep arriving while the data is being copied. The new database must receive the last order, and applications need to keep running without a coordinated restart.
 
-Route traffic through mongo-adapter and use [`GET /compatibility`](#safety-scan) to identify databases, collections and commands worth checking in your code. For a migration, use an external tool to synchronize the data, verify that the new database has caught up, then [switch writes online](#live-writer-change). The application keeps the same address.
+Route traffic through mongo-adapter and use [`GET /compatibility`](#safety-scan) to identify databases, collections and commands worth checking in your code. For a migration, use an external tool such as [MongoShake](https://github.com/alibaba/MongoShake) to synchronize the data, verify that the new database has caught up, then [switch writes online](#live-writer-change). The application keeps the same address.
 
 ### Read scaling and disaster recovery drills
 
