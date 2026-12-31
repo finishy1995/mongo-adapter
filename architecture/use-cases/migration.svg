@@ -91,10 +91,10 @@
     </g>
     <text x="121" y="515" class="white">1</text><text x="335" y="515" class="white">2</text>
     <text x="549" y="515" class="white">3</text><text x="763" y="515" class="white">4</text><text x="977" y="515" class="white">5</text>
-    <text x="121" y="558">先接入旧库</text><text x="121" y="586" class="sub">Route to source</text>
-    <text x="335" y="558">同步并试读</text><text x="335" y="586" class="sub">Sync and test reads</text>
-    <text x="549" y="558">暂存新写，核对位点</text><text x="549" y="586" class="sub">Fence and verify CDC</text>
-    <text x="763" y="558">切换、核实、放行</text><text x="763" y="586" class="sub">Switch, check, release</text>
-    <text x="977" y="558">验收并准备回切</text><text x="977" y="586" class="sub">Verify and plan rollback</text>
+    <text x="121" y="558">启动数据同步</text><text x="121" y="586" class="sub">Start replication</text>
+    <text x="335" y="558">应用分批接入</text><text x="335" y="586" class="sub">Connect in batches</text>
+    <text x="549" y="558">查兼容性、试读</text><text x="549" y="586" class="sub">Check and test reads</text>
+    <text x="763" y="558">核对位点、切换</text><text x="763" y="586" class="sub">Verify and switch</text>
+    <text x="977" y="558">反向同步、验收</text><text x="977" y="586" class="sub">Reverse CDC and verify</text>
   </g>
 </svg>

@@ -31,7 +31,56 @@ mongo-adapter translates these legacy requests and lets you configure TLS and th
 - **A query still runs but returns different results.** Starting in [MongoDB 8.0](https://www.mongodb.com/docs/manual/release-notes/8.0-compatibility/), equality checks for `null` no longer match legacy `undefined` values. The same report can now count fewer orders.
 - **The migration needs zero downtime.** Orders keep arriving while the data is being copied. The new database must receive the last order, and applications need to keep running without a coordinated restart.
 
-Route traffic through mongo-adapter and use [`GET /compatibility`](#safety-scan) to identify databases, collections and commands worth checking in your code. For a migration, use an external tool such as [MongoShake](https://github.com/alibaba/MongoShake) to synchronize the data, verify that the new database has caught up, then [switch writes online](#live-writer-change). The application keeps the same address.
+mongo-adapter can connect to several MongoDB deployments, called targets. **Only one target receives application writes at a time. Any other target can serve a share of reads.** During a migration, use an external tool such as [MongoShake](https://github.com/alibaba/MongoShake) to synchronize the data. Keep reads and writes on the old database as you move applications to the adapter in batches.
+
+Use [`GET /compatibility`](#safety-scan) to identify databases, collections and commands that a version change might affect, then review the corresponding application code. Once the new database catches up, try a small share of real queries there before [switching writes online](#live-writer-change). Applications keep the same address throughout the trial and cutover.
+
+![02B. In this 100 ms example on one adapter, the old write finishes at 60 ms. A write arriving at 30 ms waits about 70 ms before going to the new writer.](architecture/use-cases/cutover.svg)
+
+<details>
+<summary>Show the five illustrated steps from initial sync to rollback</summary>
+
+**Step 1. Synchronize the databases**
+
+![An external tool copies existing data and streams changes from the active database to the new database and an optional reporting copy.](architecture/use-cases/migration-1-sync.svg)
+
+Use [MongoShake](https://github.com/alibaba/MongoShake) or another tool that supports change data capture (CDC) to copy existing data and continuously replicate inserts, updates and deletes. Check data, indexes and progress separately for each target. Keep all application reads and writes on the old database.
+
+**Step 2. Move applications to the adapter in batches**
+
+![Application A reaches the old database through the adapter while application B still connects directly.](architecture/use-cases/migration-2-connect.svg)
+
+Start before or after replication catches up. In the [example configuration](#target-configuration), `legacy` is the old database. Set `write-target` to `legacy` and every other target's `read-percent` to `0`. Change connection strings one group at a time. If a group runs into trouble, restore its direct connection to the old database.
+
+If you want to test the adapter before enabling command translation in `parse` mode, use `forward` with a compatible source. It forwards application messages unchanged. Compare error rates, latency and business results against direct connections. If a write times out, check whether it succeeded before retrying.
+
+**Step 3. Check version differences and try real reads**
+
+![In this two-target example, the old database serves all writes and 95% of eligible queries. The new one serves 5% of eligible queries.](architecture/use-cases/migration-3-reads.svg)
+
+`GET /compatibility` flags changes in MongoDB behavior across releases. The same query can return different results even when you connect directly to the new database. Find the relevant code, check the expected results on both versions and adjust the application's queries or processing logic as needed.
+
+After catch-up, set `read-percent` on `upgraded` to `5` and call [`POST /reload`](#configuration-reload) to send it 5% of eligible queries. Read-only queries leave data unchanged but can return stale results. If problems appear, reset the share to `0` and reload. The old database now serves 100% of new queries. Existing cursors continue on their original targets.
+
+**Step 4. Keep CDC running while switching writes**
+
+![Keep CDC running from old to new. Hold new writes, drain outstanding writes, check the final replication position, reload and verify each adapter.](architecture/use-cases/migration-4-switch.svg)
+
+Once the full copy is complete, replication can keep up and compatibility issues are resolved, follow the [cutover checklist](#live-writer-change). Hold incoming writes across all applications, block bypass writers and wait until the last write to the old database reaches the new one.
+
+**Keep CDC running from old to new throughout the switch.** Change `write-target` to `upgraded`, set every `read-percent` to `0` and call `POST /reload`. New reads now follow the writer. Check `GET /status` on every adapter before changing the replication direction. The 100 ms window in figure 02B applies to one adapter. Check replication progress separately.
+
+**Step 5. Reverse replication, validate and prepare for rollback**
+
+![Applications use the new writer. Reverse CDC keeps the old database up to date so it can be verified before rollback.](architecture/use-cases/migration-5-rollback.svg)
+
+Verify the data, coordinate stopping the old-to-new stream and record the new database's position before it receives application writes. Start reverse CDC from that position. Once you confirm that it will capture every new write, release traffic. Check key records such as orders, error rates and latency.
+
+To roll back, hold incoming writes again and drain writes on the new database. Confirm that the old database has caught up and verify its data. Set `write-target` back to `legacy`, call `POST /reload` and verify every adapter. Stop reverse CDC before resuming writes.
+
+**Bypassing the adapter at any stage.** Test direct connectivity, driver compatibility and authentication ahead of time. If the adapter fails, point the application's connection string at the current writer. If the active writer is uncertain during cutover, pause writes and verify it first. Switching directly to the old database after the new one has accepted writes can leave recent data behind.
+
+</details>
 
 ### Read scaling and disaster recovery drills
 
@@ -273,10 +322,12 @@ For a version upgrade or migration between deployments, keep the application onl
 | Any | A different `forward` | Use the same checks and pause. Clients without a valid raw login must reconnect when authentication is enabled. |
 | Unchanged | Same target | Apply ordinary changes immediately |
 
-1. **Connect to the source.** Move clients over in batches. Keep `write-target: legacy` and all other read shares at zero. Check the [administrator token](#configuration-reload), application accounts and target permissions. Identify any writers that bypass the adapter.
-2. **Copy and catch up.** Run a full copy and continuous change data capture (CDC) outside the adapter while the source serves traffic. Check data, indexes, validators and replication lag before trial reads. Validate your versions with [MongoShake](https://github.com/alibaba/MongoShake) or your chosen tool. For a MongoDB 3.6 replica set, evaluate MongoShake's `oplog` reader. A standalone source has no replication oplog.
-3. **Fence writes and verify the final position.** Disable application retries, replace old pools, finish transactions and follow the [safety checks](#safety-scan). For a strict cutover with the stock binary, buffer new writes upstream of every adapter, block bypass writers and drain outstanding writes. Verify that the destination has applied the final source position. Keep this external fence in place through the next step.
-4. **Switch, verify and release.** Change `write-target` to `upgraded` and the old writer's read share to zero. Apply the file with an empty POST. Check `writer` and `routing.generation` in `GET /status` on every instance. If results differ or a response is lost, keep holding writes until you resolve the active routes. Verify the data and coordinate stopping the old CDC stream. Release traffic only when all instances agree and the previous writer can no longer accept application writes.
+1. **Start external replication.** Run a full copy and continuous change data capture (CDC) outside the adapter while the source serves traffic. Check data, indexes, validators and replication lag before trial reads. Validate your versions with [MongoShake](https://github.com/alibaba/MongoShake) or your chosen tool. For a MongoDB 3.6 replica set, evaluate MongoShake's `oplog` reader. A standalone source has no replication oplog.
+2. **Connect in batches.** Move clients to the adapter once replication starts. Keep `write-target: legacy` and all other read shares at zero. Check the [administrator token](#configuration-reload), application accounts and target permissions. Identify any writers that bypass the adapter.
+3. **Check compatibility and try reads.** Review `GET /compatibility` alongside application logs. After catch-up, [try a share of reads](#read-splitting) and monitor error rates and replication lag.
+4. **Fence writes and verify the final position.** Disable application retries, replace old pools, finish transactions and follow the [safety checks](#safety-scan). For a strict cutover with the stock binary, buffer new writes upstream of every adapter, block bypass writers and drain outstanding writes. Verify that the destination has applied the final source position.
+
+   **Switch and verify.** Change `write-target` to `upgraded` and all explicit read shares to zero. Apply the file with an empty POST. Check `writer` and `routing.generation` in `GET /status` on every instance. If results differ or a response is lost, keep holding writes until you resolve the active routes. Keep old-to-new CDC running and continue to hold writes throughout the switch and verification.
 
    ```sh
    printf 'Authorization: Bearer %s\n' "$(cat /etc/mongo-adapter/admin.token)" |
@@ -284,13 +335,11 @@ For a version upgrade or migration between deployments, keep the application onl
    curl -fsS http://127.0.0.1:8080/status
    ```
 
-5. **Verify and prepare for rollback.** Check application errors, tail latency and key records. Retain the old deployment for outstanding cursors. Once the new writer has received writes, synchronize the old deployment from the **current** writer and verify it before repeating the handoff in reverse.
+5. **Reverse replication, release writes and validate.** Confirm that all instances use the new writer and that the old one no longer accepts application writes. Verify the data, coordinate stopping the original stream and start reverse CDC from the pre-release position on the new database. Avoid replication loops. Resume traffic and check application errors, tail latency and key records. Retain the old database for outstanding cursors. Before rolling back, repeat the handoff and verify that the old database has caught up and can accept writes.
 
 ### What happens to a write during the switch
 
-![In this 100 ms example, the old write finishes at 60 ms. A write arriving at 30 ms waits about 70 ms before execution.](architecture/use-cases/cutover.svg)
-
-This timeline illustrates one adapter. Client deadlines must also cover any external buffering and the command's execution time.
+[Figure 02B](architecture/use-cases/cutover.svg) illustrates one adapter during cutover. Client deadlines must also cover any external buffering and the command's execution time.
 
 The adapter validates the complete configuration and stages any new listeners and target pools. The candidate must report a writable primary before admission closes.
 

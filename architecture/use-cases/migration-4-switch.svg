@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 400" width="1120" height="400" role="img" aria-labelledby="title desc">
+  <title id="title">确认追平后切换写库 · Verify catch-up and switch the writer</title>
+  <desc id="desc">Keep CDC running between old and new until the handoff is verified. Hold new writes, drain old writes, verify replication, reload the route and check all adapters.</desc>
+  <style>text { font-family: Arial, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif }</style>
+  <defs>
+    <g id="database" fill="none" stroke="currentColor" stroke-width="3"><path d="M-24-16v32a24 8 0 0 0 48 0v-32"/><ellipse cy="-16" rx="24" ry="8"/><path d="M-24 0a24 8 0 0 0 48 0"/></g>
+    <marker id="purple" markerUnits="userSpaceOnUse" markerWidth="13" markerHeight="13" refX="12" refY="6.5" orient="auto"><path d="M0 0 13 6.5 0 13Z" fill="#71449f"/></marker>
+  </defs>
+  <rect width="1120" height="400" fill="#fff"/>
+  <text x="34" y="49" text-anchor="start" fill="#007968" font-size="23" font-weight="bold">04 / 05</text>
+  <text x="155" y="50" text-anchor="start" fill="#142f45" font-size="28" font-weight="bold">确认追平后切换写库</text>
+  <text x="1086" y="49" text-anchor="end" fill="#007968" font-size="23" font-weight="bold">Verify catch-up and switch the writer</text>
+  <path d="M34 75H1086" stroke="#d6e2eb" stroke-width="2"/>
+  <rect x="34" y="104" width="246" height="102" rx="13" stroke-width="2" fill="#f1f6ff" stroke="#9fbde9"/>
+  <use href="#database" x="78" y="155" color="#2859ac"/>
+  <text x="191" y="150" text-anchor="middle" fill="#2859ac" font-size="24" font-weight="bold">旧库</text>
+  <text x="191" y="180" text-anchor="middle" fill="#42596b" font-size="19">Old database</text>
+  <rect x="840" y="104" width="246" height="102" rx="13" stroke-width="2" fill="#ebfaf6" stroke="#8dcfc6"/>
+  <use href="#database" x="884" y="155" color="#007968"/>
+  <text x="997" y="150" text-anchor="middle" fill="#007968" font-size="24" font-weight="bold">新库</text>
+  <text x="997" y="180" text-anchor="middle" fill="#42596b" font-size="19">New database</text>
+  <path d="M281 155H836" stroke="#71449f" stroke-width="3.5" fill="none" stroke-dasharray="9 6" marker-end="url(#purple)"/>
+  <text x="560" y="142" text-anchor="middle" fill="#71449f" font-size="20" font-weight="bold">切换期间保持同步</text>
+  <text x="560" y="185" text-anchor="middle" fill="#71449f" font-size="18">Keep CDC running through cutover</text>
+  <path d="M124 262H996" stroke="#c1d5dd" stroke-width="4"/>
+  <circle cx="124" cy="262" r="19" fill="#915015"/>
+  <text x="124" y="269" text-anchor="middle" fill="white" font-size="20" font-weight="bold">1</text>
+  <text x="124" y="321" text-anchor="middle" fill="#915015" font-size="22" font-weight="bold">暂存新写入</text>
+  <text x="124" y="352" text-anchor="middle" fill="#405e73" font-size="19">Hold new writes</text>
+  <circle cx="340" cy="262" r="19" fill="#2859ac"/>
+  <text x="340" y="269" text-anchor="middle" fill="white" font-size="20" font-weight="bold">2</text>
+  <text x="340" y="321" text-anchor="middle" fill="#2859ac" font-size="22" font-weight="bold">等旧写完成</text>
+  <text x="340" y="352" text-anchor="middle" fill="#405e73" font-size="19">Drain writes</text>
+  <circle cx="560" cy="262" r="19" fill="#71449f"/>
+  <text x="560" y="269" text-anchor="middle" fill="white" font-size="20" font-weight="bold">3</text>
+  <text x="560" y="321" text-anchor="middle" fill="#71449f" font-size="22" font-weight="bold">核对最终位点</text>
+  <text x="560" y="352" text-anchor="middle" fill="#405e73" font-size="19">Verify final position</text>
+  <circle cx="780" cy="262" r="19" fill="#007968"/>
+  <text x="780" y="269" text-anchor="middle" fill="white" font-size="20" font-weight="bold">4</text>
+  <text x="780" y="321" text-anchor="middle" fill="#007968" font-size="22" font-weight="bold">切换写库</text>
+  <text x="780" y="352" text-anchor="middle" fill="#405e73" font-size="19">POST /reload</text>
+  <circle cx="996" cy="262" r="19" fill="#007968"/>
+  <text x="996" y="269" text-anchor="middle" fill="white" font-size="20" font-weight="bold">5</text>
+  <text x="996" y="321" text-anchor="middle" fill="#007968" font-size="22" font-weight="bold">逐实例确认</text>
+  <text x="996" y="352" text-anchor="middle" fill="#405e73" font-size="19">GET /status</text>
+</svg>

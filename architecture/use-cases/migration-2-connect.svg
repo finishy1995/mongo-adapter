@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 376" width="1120" height="376" role="img" aria-labelledby="title desc">
+  <title id="title">分批接入，仍然读写旧库 · Move applications in batches</title>
+  <desc id="desc">Application A uses the adapter to reach the old writer. Application B still uses its direct connection to the same database.</desc>
+  <style>text { font-family: Arial, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif }</style>
+  <defs>
+    <g id="database" fill="none" stroke="currentColor" stroke-width="3"><path d="M-24-16v32a24 8 0 0 0 48 0v-32"/><ellipse cy="-16" rx="24" ry="8"/><path d="M-24 0a24 8 0 0 0 48 0"/></g>
+    <g id="app" fill="none" stroke="currentColor" stroke-width="3" stroke-linejoin="round"><rect x="-24" y="-20" width="48" height="35" rx="4"/><path d="M-24-10H24M-12 22H12M0 15V22M-14-2l5 5-5 5m11 0H9"/></g>
+    <marker id="blue" markerUnits="userSpaceOnUse" markerWidth="13" markerHeight="13" refX="12" refY="6.5" orient="auto"><path d="M0 0 13 6.5 0 13Z" fill="#2859ac"/></marker>
+    <marker id="ink" markerUnits="userSpaceOnUse" markerWidth="13" markerHeight="13" refX="12" refY="6.5" orient="auto"><path d="M0 0 13 6.5 0 13Z" fill="#405e73"/></marker>
+  </defs>
+  <rect width="1120" height="376" fill="#fff"/>
+  <text x="34" y="49" text-anchor="start" fill="#007968" font-size="23" font-weight="bold">02 / 05</text>
+  <text x="155" y="50" text-anchor="start" fill="#142f45" font-size="28" font-weight="bold">分批接入，仍然读写旧库</text>
+  <text x="1086" y="49" text-anchor="end" fill="#007968" font-size="23" font-weight="bold">Move applications in batches</text>
+  <path d="M34 75H1086" stroke="#d6e2eb" stroke-width="2"/>
+  <rect x="34" y="105" width="246" height="102" rx="13" stroke-width="2" fill="#f3f6f9" stroke="#bdcbd6"/>
+  <use href="#app" x="78" y="156" color="#405e73"/>
+  <text x="191" y="151" text-anchor="middle" fill="#405e73" font-size="24" font-weight="bold">应用 A</text>
+  <text x="191" y="181" text-anchor="middle" fill="#42596b" font-size="19">App A</text>
+  <rect x="34" y="243" width="246" height="102" rx="13" stroke-width="2" fill="#f3f6f9" stroke="#bdcbd6"/>
+  <use href="#app" x="78" y="294" color="#405e73"/>
+  <text x="191" y="289" text-anchor="middle" fill="#405e73" font-size="24" font-weight="bold">应用 B</text>
+  <text x="191" y="319" text-anchor="middle" fill="#42596b" font-size="19">App B</text>
+  <rect x="425" y="105" width="270" height="102" rx="13" stroke-width="2" fill="#13354a" stroke="#13354a"/>
+  <text x="560" y="151" text-anchor="middle" fill="#fff" font-size="24" font-weight="bold">mongo-adapter</text>
+  <text x="560" y="181" text-anchor="middle" fill="#83e7d5" font-size="19">forward / parse</text>
+  <rect x="840" y="174" width="246" height="102" rx="13" stroke-width="2" fill="#f1f6ff" stroke="#9fbde9"/>
+  <use href="#database" x="884" y="225" color="#2859ac"/>
+  <text x="997" y="220" text-anchor="middle" fill="#2859ac" font-size="24" font-weight="bold">旧库 · 读写</text>
+  <text x="997" y="250" text-anchor="middle" fill="#42596b" font-size="19">Old · Read/write</text>
+  <path d="M281 156H421" stroke="#405e73" stroke-width="3.5" fill="none" marker-end="url(#ink)"/>
+  <text x="353" y="143" text-anchor="middle" fill="#405e73" font-size="20" font-weight="bold">已接入</text>
+  <text x="353" y="186" text-anchor="middle" fill="#405e73" font-size="18">Via adapter</text>
+  <path d="M696 156H750Q768 156 768 174V182Q768 200 786 200H836" stroke="#2859ac" stroke-width="3.5" fill="none" marker-end="url(#blue)"/>
+  <path d="M281 294H750Q768 294 768 276V268Q768 250 786 250H836" stroke="#2859ac" stroke-width="3.5" fill="none" marker-end="url(#blue)"/>
+  <text x="515" y="281" text-anchor="middle" fill="#2859ac" font-size="20" font-weight="bold">暂时保留原连接</text>
+  <text x="515" y="324" text-anchor="middle" fill="#2859ac" font-size="18">Still connected directly</text>
+</svg>

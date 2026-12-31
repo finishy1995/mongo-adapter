@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 376" width="1120" height="376" role="img" aria-labelledby="title desc">
+  <title id="title">先复制数据，再持续同步 · Copy data and keep changes flowing</title>
+  <desc id="desc">The old database serves applications. An external tool copies the data and streams changes to the new database and an optional reporting copy.</desc>
+  <style>text { font-family: Arial, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif }</style>
+  <defs>
+    <g id="database" fill="none" stroke="currentColor" stroke-width="3"><path d="M-24-16v32a24 8 0 0 0 48 0v-32"/><ellipse cy="-16" rx="24" ry="8"/><path d="M-24 0a24 8 0 0 0 48 0"/></g>
+    <g id="sync" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M-20 1a20 20 0 0 1 38-10M18-21v12H6M20-1a20 20 0 0 1-38 10M-18 21V9h12"/></g>
+    <marker id="purple" markerUnits="userSpaceOnUse" markerWidth="13" markerHeight="13" refX="12" refY="6.5" orient="auto"><path d="M0 0 13 6.5 0 13Z" fill="#71449f"/></marker>
+  </defs>
+  <rect width="1120" height="376" fill="#fff"/>
+  <text x="34" y="49" text-anchor="start" fill="#007968" font-size="23" font-weight="bold">01 / 05</text>
+  <text x="155" y="50" text-anchor="start" fill="#142f45" font-size="28" font-weight="bold">先复制数据，再持续同步</text>
+  <text x="1086" y="49" text-anchor="end" fill="#007968" font-size="23" font-weight="bold">Copy data and keep changes flowing</text>
+  <path d="M34 75H1086" stroke="#d6e2eb" stroke-width="2"/>
+  <rect x="34" y="174" width="246" height="102" rx="13" stroke-width="2" fill="#f1f6ff" stroke="#9fbde9"/>
+  <use href="#database" x="78" y="225" color="#2859ac"/>
+  <text x="191" y="220" text-anchor="middle" fill="#2859ac" font-size="24" font-weight="bold">旧库 · 读写</text>
+  <text x="191" y="250" text-anchor="middle" fill="#42596b" font-size="19">Old · Read/write</text>
+  <rect x="425" y="174" width="270" height="102" rx="13" stroke-width="2" fill="#f7f1ff" stroke="#c8b1e5"/>
+  <use href="#sync" x="469" y="225" color="#71449f"/>
+  <text x="594" y="220" text-anchor="middle" fill="#71449f" font-size="24" font-weight="bold">外部工具</text>
+  <text x="594" y="250" text-anchor="middle" fill="#42596b" font-size="19">MongoShake</text>
+  <rect x="840" y="105" width="246" height="102" rx="13" stroke-width="2" fill="#ebfaf6" stroke="#8dcfc6"/>
+  <use href="#database" x="884" y="156" color="#007968"/>
+  <text x="997" y="151" text-anchor="middle" fill="#007968" font-size="24" font-weight="bold">新库</text>
+  <text x="997" y="181" text-anchor="middle" fill="#42596b" font-size="19">New database</text>
+  <rect x="840" y="243" width="246" height="102" rx="13" stroke-width="2" fill="#f3f6f9" stroke="#bdcbd6"/>
+  <use href="#database" x="884" y="294" color="#405e73"/>
+  <text x="997" y="289" text-anchor="middle" fill="#405e73" font-size="24" font-weight="bold">分析库</text>
+  <text x="997" y="319" text-anchor="middle" fill="#42596b" font-size="19">Reporting copy</text>
+  <path d="M281 225H421" stroke="#71449f" stroke-width="3.5" fill="none" stroke-dasharray="9 6" marker-end="url(#purple)"/>
+  <text x="352" y="212" text-anchor="middle" fill="#71449f" font-size="20" font-weight="bold">全量 + 增量</text>
+  <text x="352" y="255" text-anchor="middle" fill="#71449f" font-size="18">Copy + CDC</text>
+  <path d="M696 225H750Q768 225 768 207V174Q768 156 786 156H836" stroke="#71449f" stroke-width="3.5" fill="none" stroke-dasharray="9 6" marker-end="url(#purple)"/>
+  <path d="M768 208V276Q768 294 786 294H836" stroke="#71449f" stroke-width="3.5" fill="none" stroke-dasharray="9 6" marker-end="url(#purple)"/>
+</svg>

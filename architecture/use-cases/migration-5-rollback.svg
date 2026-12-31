@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 376" width="1120" height="376" role="img" aria-labelledby="title desc">
+  <title id="title">验收新库，保留回切能力 · Validate the new writer and prepare for rollback</title>
+  <desc id="desc">Applications now use the new writer via the adapter. Reverse CDC brings the old database up to date. Verify it before switching back.</desc>
+  <style>text { font-family: Arial, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif }</style>
+  <defs>
+    <g id="database" fill="none" stroke="currentColor" stroke-width="3"><path d="M-24-16v32a24 8 0 0 0 48 0v-32"/><ellipse cy="-16" rx="24" ry="8"/><path d="M-24 0a24 8 0 0 0 48 0"/></g>
+    <g id="app" fill="none" stroke="currentColor" stroke-width="3" stroke-linejoin="round"><rect x="-24" y="-20" width="48" height="35" rx="4"/><path d="M-24-10H24M-12 22H12M0 15V22M-14-2l5 5-5 5m11 0H9"/></g>
+    <marker id="teal" markerUnits="userSpaceOnUse" markerWidth="13" markerHeight="13" refX="12" refY="6.5" orient="auto"><path d="M0 0 13 6.5 0 13Z" fill="#007968"/></marker>
+    <marker id="purple" markerUnits="userSpaceOnUse" markerWidth="13" markerHeight="13" refX="12" refY="6.5" orient="auto"><path d="M0 0 13 6.5 0 13Z" fill="#71449f"/></marker>
+    <marker id="ink" markerUnits="userSpaceOnUse" markerWidth="13" markerHeight="13" refX="12" refY="6.5" orient="auto"><path d="M0 0 13 6.5 0 13Z" fill="#405e73"/></marker>
+  </defs>
+  <rect width="1120" height="376" fill="#fff"/>
+  <text x="34" y="49" text-anchor="start" fill="#007968" font-size="23" font-weight="bold">05 / 05</text>
+  <text x="155" y="50" text-anchor="start" fill="#142f45" font-size="28" font-weight="bold">验收新库，保留回切能力</text>
+  <text x="1086" y="49" text-anchor="end" fill="#007968" font-size="23" font-weight="bold">Validate the new writer and prepare for rollback</text>
+  <path d="M34 75H1086" stroke="#d6e2eb" stroke-width="2"/>
+  <rect x="34" y="105" width="246" height="102" rx="13" stroke-width="2" fill="#f3f6f9" stroke="#bdcbd6"/>
+  <use href="#app" x="78" y="156" color="#405e73"/>
+  <text x="191" y="151" text-anchor="middle" fill="#405e73" font-size="24" font-weight="bold">业务应用</text>
+  <text x="191" y="181" text-anchor="middle" fill="#42596b" font-size="19">Application</text>
+  <rect x="425" y="105" width="270" height="102" rx="13" stroke-width="2" fill="#13354a" stroke="#13354a"/>
+  <text x="560" y="151" text-anchor="middle" fill="#fff" font-size="24" font-weight="bold">mongo-adapter</text>
+  <text x="560" y="181" text-anchor="middle" fill="#83e7d5" font-size="19">write-target: upgraded</text>
+  <rect x="840" y="105" width="246" height="102" rx="13" stroke-width="2" fill="#ebfaf6" stroke="#8dcfc6"/>
+  <use href="#database" x="884" y="156" color="#007968"/>
+  <text x="997" y="151" text-anchor="middle" fill="#007968" font-size="24" font-weight="bold">新库 · 读写</text>
+  <text x="997" y="181" text-anchor="middle" fill="#42596b" font-size="19">New · Read/write</text>
+  <rect x="34" y="243" width="246" height="102" rx="13" stroke-width="2" fill="#f1f6ff" stroke="#9fbde9"/>
+  <use href="#database" x="78" y="294" color="#2859ac"/>
+  <text x="191" y="289" text-anchor="middle" fill="#2859ac" font-size="24" font-weight="bold">旧库 · 备用</text>
+  <text x="191" y="319" text-anchor="middle" fill="#42596b" font-size="19">Old · Standby</text>
+  <path d="M281 156H421" stroke="#405e73" stroke-width="3.5" fill="none" marker-end="url(#ink)"/>
+  <path d="M696 156H836" stroke="#007968" stroke-width="3.5" fill="none" marker-end="url(#teal)"/>
+  <text x="768" y="143" text-anchor="middle" fill="#007968" font-size="20" font-weight="bold">读写</text>
+  <text x="768" y="186" text-anchor="middle" fill="#007968" font-size="18">Read/write</text>
+  <path d="M963 208V273Q963 294 942 294H284" stroke="#71449f" stroke-width="3.5" fill="none" stroke-dasharray="9 6" marker-end="url(#purple)"/>
+  <text x="615" y="281" text-anchor="middle" fill="#71449f" font-size="20" font-weight="bold">反向同步，回切前确认旧库已追平</text>
+  <text x="615" y="324" text-anchor="middle" fill="#71449f" font-size="18">Reverse CDC · Verify catch-up before rollback</text>
+</svg>
