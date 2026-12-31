@@ -4,9 +4,44 @@ English · [简体中文](README.zh-CN.md)
 
 mongo-adapter forwards read and write requests from your application to a MongoDB database. It can help older applications work with newer versions of MongoDB and let you keep the same connection address when you move the database to a new server.
 
-## Use cases and FAQ
+## Use cases
 
-[Driver compatibility](architecture/use-cases/driver-compatibility.svg) · [Migration](architecture/use-cases/migration.svg) · [Cutover timeline](architecture/use-cases/cutover.svg) · [Read routing](architecture/use-cases/read-routing.svg)
+### Third-party and older drivers
+
+![An older application sends a query to a local adapter, which translates it and connects to a newer MongoDB server over TLS.](architecture/use-cases/driver-compatibility.svg)
+
+A driver lets an application talk to a database. Replacing it in an older application can be difficult during a MongoDB upgrade or a move to the cloud.
+
+- **The connection succeeds, but queries fail.** [Skynet](https://github.com/cloudwu/skynet) has its own [MongoDB driver written in C and Lua](https://github.com/cloudwu/skynet/discussions/1619). Older Skynet releases, the unmaintained [mgo](https://github.com/go-mgo/mgo) and some older official drivers can use [query protocols that newer MongoDB servers reject](https://www.mongodb.com/docs/manual/legacy-opcodes/).
+- **The application can't connect to the cloud.** [Atlas](https://www.mongodb.com/docs/atlas/driver-connection/), MongoDB's managed cloud database service, requires TLS encryption. Older Skynet MongoDB drivers lack built-in TLS, and mgo needs a [custom connection function](https://pkg.go.dev/gopkg.in/mgo.v2#DialInfo) for TLS.
+- **TLS support can fall behind.** To benefit from the security features of [newer versions such as TLS 1.3](https://www.mongodb.com/docs/atlas/reference/faq/security/), each older application may need an updated driver, runtime or encryption library.
+- **Recovery after an election takes time.** Older official drivers may take longer to [detect a new primary](https://www.mongodb.com/community/forums/t/mongodb-node-js-driver-3-6-0-released/7366). Support for [automatically retrying reads and writes](https://pymongo.readthedocs.io/en/3.12.3/changelog.html#changes-in-version-3-9-0) also varies by version.
+- **Requests queue up or time out after maintenance.** When a pool runs out of available connections, slow reconnection can prolong an outage. Some [older drivers](https://pymongo.readthedocs.io/en/4.0/changelog.html) lack [`maxConnecting`](https://www.mongodb.com/docs/manual/administration/connection-pool-overview/), which controls how many connections a pool can open at once.
+- **Pool settings vary by driver.** For example, the [current C++ driver documentation](https://www.mongodb.com/docs/languages/cpp/cpp-driver/current/connect/connection-pools/) omits `maxIdleTimeMS`, the limit on how long a connection can sit idle.
+
+[Run mongo-adapter alongside the application](#legacy-drivers-and-tls) to translate supported requests and configure TLS and the database connection pool independently.
+
+### Version upgrades and database migrations
+
+![The application keeps the same address while an external tool copies data. The adapter sends writes to the old database before cutover and the new one afterward.](architecture/use-cases/migration.svg)
+
+- **Which code needs to change?** Release notes describe what changed, but tracking down the affected applications and queries can take time.
+- **A query still runs but returns different results.** Starting in [MongoDB 8.0](https://www.mongodb.com/docs/manual/release-notes/8.0-compatibility/), equality checks for `null` no longer match legacy `undefined` values. The same report can now count fewer orders.
+- **The migration needs zero downtime.** Orders keep arriving while the data is being copied. The new database must receive the last order, and applications need to keep running without a coordinated restart.
+
+Route traffic through mongo-adapter and use [`GET /compatibility`](#safety-scan) to identify databases, collections and commands worth checking in your code. For a migration, use an external tool to synchronize the data, verify that the new database has caught up, then [switch writes online](#live-writer-change). The application keeps the same address.
+
+### Read scaling and disaster recovery drills
+
+![Eligible queries are split across the writer, a read target and a standby. Writes and transactions stay on the writer.](architecture/use-cases/read-routing.svg)
+
+- **Analytics span clouds or regions.** Adding [secondary nodes to serve reads](https://www.mongodb.com/docs/manual/core/read-preference/) often suffices. If the primary database runs on AWS and analysts run reports on Alibaba Cloud or in another region, they may need a separate copy close to them.
+- **Can you restore the backup?** Restore it in an isolated environment, check how recent the recovered data is, then test reads and writes with the application's permissions.
+- **Do the results match the primary?** For example, does the same order have the same amount and status on both sides? Compare data from the same point in time.
+
+Once external replication catches up, [route a small share of queries](#read-splitting) to a read target or standby and monitor latency and errors. Each query goes to one database. Run restores, write tests and comparisons across databases separately.
+
+## FAQ
 
 **Why use an adapter?** A team maintaining several applications can implement protocol translation, database TLS and routing once. Reusing that work can save engineering days when upgrading each driver would require separate code changes and releases. Budget for the extra network hop, operating the proxy and testing each workload.
 
@@ -14,9 +49,9 @@ mongo-adapter forwards read and write requests from your application to a MongoD
 
 **Which mode should I use?** Start with `parse` for normal operation. If you want to measure the effect of introducing the proxy before translating commands, use `forward` with a compatible source. It relays business frames over dedicated TCP sockets. Protect remote traffic with an external encrypted tunnel. You can [switch to a parsed destination](#live-writer-change) from either mode.
 
-**Can I migrate without taking the application offline?** Keep the endpoint stable while external replication copies data and catches up. During a writer change, new ordinary writes wait in memory for up to the remaining [switch window](#what-happens-to-a-write-during-the-switch) (default `100ms`) before execution. Allow for extra latency and [interrupted transactions](#transactions-during-a-writer-change). A strict handoff needs external coordination to block all old writes and verify the final replication position.
+**Does the adapter guarantee zero downtime?** No. New writes may [briefly wait](#what-happens-to-a-write-during-the-switch) and [active transactions can be interrupted](#transactions-during-a-writer-change). To keep the application online, coordinate all writers, verify that the old database has stopped accepting writes and the new one has caught up, and rehearse timeouts and recovery.
 
-**Can I add read capacity or exercise a standby?** After verifying replication, [send a share of eligible reads](#read-splitting) to another deployment. Each initial query goes to one target. **Cross-target read comparison is planned.** Today, check consistency separately and monitor replication lag.
+**If the standby serves reads, can it take over?** You still need to check replication progress, write permissions and capacity under a realistic workload. The adapter never promotes a standby automatically.
 
 **Do I still need to test?** Yes. Any tool, including this adapter, can have bugs. The [recorded CRUD run](e2e/RESULTS.md) passed 261 checks across seven PyMongo versions against standalone MongoDB 8.0.38. It did not exercise TLS or live migration. Rehearse your actual commands, permissions, TLS, peak load, timeouts, cutover and recovery in an isolated environment before rollout.
 
@@ -32,8 +67,6 @@ go build -o mongo-adapter .
 For a single parsed target you can also use `./mongo-adapter -uri='mongodb://127.0.0.1:27017' -listen=127.0.0.1:37017 -expose=127.0.0.1:37017`. A single target uses the same transaction and reload logic as a multi-target setup.
 
 ### Legacy drivers and TLS
-
-![A local adapter converts an old driver's OP_QUERY to find over TLS and returns OP_REPLY over loopback.](architecture/use-cases/driver-compatibility.svg)
 
 In `parse` mode the adapter advertises its own address during discovery. For example, it converts a supported [legacy collection query](protocol/legacy.go) into a `find` command. A separate [Go driver pool](network/credentials.go) executes it. The adapter encodes the reply for the original client and sets `responseTo` to the request ID. Check the [supported commands](#translation-mode-compatibility-and-tests) and the wire versions your driver accepts.
 
@@ -109,8 +142,6 @@ For cutover, connect clients to `mongodb://127.0.0.1:37017/?directConnection=tru
 Keep endpoints distinct even through SRV records, aliases and replica set discovery. For a two-target deployment the old flag combination `-uri=... -mirror-uri=... -read-split=70:30` selects a forward writer and a parsed reader. Do not combine these flags with `targets`.
 
 ### Read splitting
-
-![Each eligible initial read goes to one of three targets, with example shares of 60%, 30% and 10%. Comparing reads across targets is planned.](architecture/use-cases/read-routing.svg)
 
 After baseline verification and CDC catch-up, set `read-percent: 30` on `upgraded` and `read-percent: 10` on `reporting`. The writer receives the remaining 60%. Explicit requests of 70 and 40 become 70 and 30. A zero share is also valid for a future writer.
 
@@ -230,8 +261,6 @@ The first [safety check](routing/safety.go) is `retryable_writes`. An applicatio
 The independent `GET /compatibility` [rule scan](mirror/rules.go) reports command compatibility findings for the active routes. These advisory findings contain namespace names and counts, stay in memory and reset on restart. They do not block reloads.
 
 ## Live writer change
-
-![One endpoint, successive writer routes and an external replication path. Fence, verify, switch and release before planning a return.](architecture/use-cases/migration.svg)
 
 For a version upgrade or migration between deployments, keep the application online behind a stable endpoint. Use `parse` on both sides for normal operation. To introduce the adapter in stages, start with `forward` on a compatible source and compare latency, errors and business results with direct access. The adapter still inspects commands and handles discovery. Protect all raw connections, including discovery, with an authenticated encrypted tunnel when crossing hosts. Use TLS for parsed targets and both ends of replication. Keep the management API on loopback or behind a trusted TLS terminator.
 

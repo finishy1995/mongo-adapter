@@ -4,9 +4,44 @@
 
 mongo-adapter 把应用的读写请求转给 MongoDB 数据库。它可以帮老应用连上新版数据库，也能让应用在数据库搬到新服务器后继续使用原来的连接地址。
 
-## 适用场景与常见问题
+## 适用场景
 
-[驱动兼容图](architecture/use-cases/driver-compatibility.svg) · [迁移架构图](architecture/use-cases/migration.svg) · [切换时间线](architecture/use-cases/cutover.svg) · [读分流与校验图](architecture/use-cases/read-routing.svg)
+### 非官方驱动与老驱动
+
+![老应用把查询发给同机的 adapter，由它转换请求，再通过 TLS 连接新版 MongoDB。](architecture/use-cases/driver-compatibility.svg)
+
+应用通过驱动访问数据库。数据库升级或上云时，老应用往往很难更换驱动。
+
+- **能连上，却查不了数据。** [Skynet](https://github.com/cloudwu/skynet) 用 [C 和 Lua 自行实现了 MongoDB 驱动](https://github.com/cloudwu/skynet/discussions/1619)。老版 Skynet、已停止维护的 [mgo](https://github.com/go-mgo/mgo) 和部分旧版官方驱动都可能使用[新版 MongoDB 不再支持的查询协议](https://www.mongodb.com/docs/manual/legacy-opcodes/)。
+- **连不上云数据库。** MongoDB 官方托管的云数据库 [Atlas](https://www.mongodb.com/docs/atlas/driver-connection/) 要求用 TLS 加密传输。老版 Skynet 的 MongoDB 驱动没有内置 TLS，mgo 则需要[自行接入 TLS](https://pkg.go.dev/gopkg.in/mgo.v2#DialInfo)。
+- **支持 TLS，也可能跟不上新版本。** 为了用上 [TLS 1.3 等新版本](https://www.mongodb.com/docs/atlas/reference/faq/security/)的安全特性，多个老应用可能都要升级驱动、运行环境或加密库。
+- **主节点切换后恢复慢。** 旧版官方驱动可能较晚[发现新主节点](https://www.mongodb.com/community/forums/t/mongodb-node-js-driver-3-6-0-released/7366)，对[读写失败后自动重试](https://pymongo.readthedocs.io/en/3.12.3/changelog.html#changes-in-version-3-9-0)的支持也因版本而异。
+- **维护后请求排队、超时。** 可用连接耗尽时，重建连接太慢会延长业务中断时间。部分[老驱动](https://pymongo.readthedocs.io/en/4.0/changelog.html)无法用 [`maxConnecting`](https://www.mongodb.com/docs/manual/administration/connection-pool-overview/) 调整同时新建的连接数。
+- **连接池参数不通用。** 例如，[官方 C++ 驱动当前的文档](https://www.mongodb.com/docs/languages/cpp/cpp-driver/current/connect/connection-pools/)未列出设置连接最长空闲时间的 `maxIdleTimeMS`。
+
+把 mongo-adapter [部署在应用所在的机器上](#老驱动与-tls)，就能转换部分旧式请求，并独立配置数据库侧的 TLS 和连接池。
+
+### 版本升级与数据库迁移
+
+![应用始终连接同一个地址。外部工具同步数据，adapter 在切换前写旧库，切换后写新库。](architecture/use-cases/migration.svg)
+
+- **不知道哪些代码要改。** 版本说明列出了变化，却很难看出哪些应用、哪些查询会受影响。
+- **查询成功，结果却变了。** 例如从 [MongoDB 8.0](https://www.mongodb.com/docs/manual/release-notes/8.0-compatibility/) 开始，查询 `null` 不再匹配旧数据中的 `undefined` 值，同一张报表可能少算几笔。
+- **迁移要求零停机。** 复制数据期间，旧库还在接收新订单。切换时既要确保新库收到了最后一笔订单，又要避免所有应用同时改地址、重启。
+
+先让业务请求经过 mongo-adapter，通过 [`GET /compatibility`](#安全扫描) 查看可能受影响的库、集合和命令，再回到代码里核对。迁移时，先用外部工具同步数据，确认追平后再[在线切换写库](#在线切换写库)。应用的连接地址始终不变。
+
+### 读扩容与灾备演练
+
+![符合条件的查询按比例分给写库、扩展读库和灾备库。写入和事务仍走写库。](architecture/use-cases/read-routing.svg)
+
+- **跨云或异地分析。** 一般可以增加只读节点来[分担查询](https://www.mongodb.com/docs/manual/core/read-preference/)。如果主库在 AWS，分析团队在阿里云或其他地区跑报表，可能还需要就近查询一份独立的数据副本。
+- **备份能恢复吗？** 要在隔离环境里实际恢复一次，确认能恢复到什么时间点，再用业务账号试读、试写。
+- **读到的内容和主库一致吗？** 例如，同一笔订单在两边的金额和状态是否相同？比对时要确保两边的数据对应同一时间点。
+
+外部工具同步数据后，可以让 mongo-adapter [把少量查询分给读库或灾备库](#读分流)，观察响应时间和错误率。每次查询只发往一个库，恢复、写入测试和跨库结果比对需要另行完成。
+
+## 常见问题
 
 **为什么要用 adapter？** 多个应用各自升级驱动，往往要分别改代码、联调和发布。把协议转换、数据库侧 TLS 和路由放在 adapter 里，各应用就能复用这些能力。在适用的场景里，这能降低改造复杂度、节省开发人天。评估收益时，也要计入多一跳的延迟、代理运维和回归测试成本。
 
@@ -14,9 +49,9 @@ mongo-adapter 把应用的读写请求转给 MongoDB 数据库。它可以帮老
 
 **解析和转发模式怎么选？** 常规部署选 `parse`。如果担心命令转换影响原有业务，可以先在兼容的旧库前使用 `forward`，通过专用 TCP 连接转发原始业务报文，单独观察接入代理的影响。跨机转发需要额外的加密隧道。两种模式都可以[在线切换到解析目标](#在线切换写库)。
 
-**升级或迁移时，应用可以不停服吗？** 可以保持入口不变，在旧库服务期间完成全量复制和增量追平。切换写库时，普通新写在内存中等待[切换窗口](#切换窗口内的请求)结束，默认窗口为 `100ms`。要为短暂的延迟上升预留时间，并处理[已有事务中断](#切换写库时的事务)。严格交接还需要外部协调，确保旧库不再接收新写入，且目标已追到最终复制位点。
+**能保证迁移时零停机吗？** 不能保证。切换时，新的写入可能[短暂等待](#切换窗口内的请求)，[已有事务可能中断](#切换写库时的事务)。要保持应用在线，还需协调所有写入方，确认旧库停止接收写入、新库追平，并提前演练超时和故障恢复。
 
-**能扩展读能力或演练灾备吗？** 确认数据同步后，可[分出一部分符合条件的读请求](#读分流)给扩展库或灾备库。每次初始查询只选一个目标。**跨库校验读待实现。** 现阶段请另行核对数据一致性并监控复制延迟。
+**灾备库能正常查询，就能接管业务吗？** 还要验证数据是否追平、写入权限是否正确、切换后能否处理真实负载。adapter 不会自动把灾备库提升为写库。
 
 **用了 adapter 还需要测试吗？** 需要。任何项目、工具和代码都可能有缺陷。已有的 [CRUD 测试记录](e2e/RESULTS.md)覆盖 7 个 PyMongo 版本和单机 MongoDB 8.0.38，共通过 261 项检查，未覆盖 TLS 或在线迁移。上线前应尽可能在隔离环境中复现真实命令、权限、TLS、峰值负载和超时设置，演练切换与故障恢复。
 
@@ -32,8 +67,6 @@ go build -o mongo-adapter .
 只有一个解析目标时，也可以运行 `./mongo-adapter -uri='mongodb://127.0.0.1:27017' -listen=127.0.0.1:37017 -expose=127.0.0.1:37017`。单目标和多目标使用相同的事务与配置重载逻辑。
 
 ### 老驱动与 TLS
-
-![旧驱动通过本机回环发送 OP_QUERY，adapter 通过 TLS 执行 find，再按客户端协议返回 OP_REPLY。](architecture/use-cases/driver-compatibility.svg)
 
 在 `parse` 模式下，adapter 在握手时向客户端公布自己的地址。以一次普通的集合查询为例，adapter 将受支持的[旧式查询](protocol/legacy.go)转换成 `find` 命令，交给独立的 [Go 驱动连接池](network/credentials.go)执行，再按原客户端协议编码回包，用 `responseTo` 对应原请求 ID。接入前请确认[命令支持范围](#解析模式的兼容范围与测试)和驱动能接受的协议版本。
 
@@ -109,8 +142,6 @@ targets:
 确保各端点在 SRV 解析、别名展开和副本集发现后仍彼此独立。双目标部署也可使用旧参数 `-uri=... -mirror-uri=... -read-split=70:30`，对应转发写库和解析读库。这组参数不能与 `targets` 同时使用。
 
 ### 读分流
-
-![每次符合条件的初始读只选一个目标。示例中写库承接 60%，扩展读库 30%，灾备库 10%。跨库校验读待实现。](architecture/use-cases/read-routing.svg)
 
 核对基线数据并确认增量同步（CDC）追平后，可为 `upgraded` 设置 `read-percent: 30`，为 `reporting` 设置 `read-percent: 10`，写库承接余下的 60%。如果两个目标按优先级先后申请 70% 和 40%，实际份额为 70% 和 30%。未来准备接管写入的目标也可以暂时不分配读流量。
 
@@ -230,8 +261,6 @@ adapter 通过 `autocommit:false`、标准会话 UUID 和 int64 类型的 `txnNu
 独立的 `GET /compatibility` [规则扫描](mirror/rules.go)报告当前路由的命令兼容性问题。提示包含命名空间和次数，仅保留在内存中，重启后清空，不阻止配置重载。
 
 ## 在线切换写库
-
-![应用使用固定入口。切换前业务写入旧库，切换后写入新库。外部工具负责复制，管理端通过认证后的重载接口切换路由。](architecture/use-cases/migration.svg)
 
 版本升级或跨库迁移时，应用通过固定入口持续服务。常规做法是源库和目标库都使用 `parse`。若要分阶段接入，可以先让兼容的源库使用 `forward`，把延迟、错误和业务结果与直连时的基线做对比。转发模式仍会检查命令、处理拓扑发现。跨机时，所有原始 TCP 连接（包括发现流量）都应经过有身份认证的加密隧道。解析目标和外部复制链路的两端都启用 TLS。管理 API 仅绑定回环或放在可信的 TLS 终止层之后。
 
