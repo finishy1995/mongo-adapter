@@ -43,4 +43,4 @@ Run the focused suite from the repository root on Unix.
 go test -race ./auth ./network ./protocol . -run 'Test(PrivateStore|SealedCredential|RejectBadStoreAndCredentials|SingleTargetLoginURI|AuthenticatedCutover|InheritedCutover|InheritedTargetCredentials|TargetCredentialPriority|RevokeHeldWrite|InspectLogin|AuthenticatedUser|AccountAdministration|AuthConfigAndReload|FullConfigurationReload|TransactionAcrossReloadAndQueuedWrite)$' -count=1
 ```
 
-The [socket tests](../network/auth_test.go) use the Go driver and simulated servers on ephemeral loopback ports. They cover SCRAM-SHA-256 and SCRAM-SHA-1, separate salts, per-user pool reuse, explicit overrides, split reads, writer changes in both directions and revocation. Real MongoDB role enforcement, TLS termination and production failover remain unverified.
+See [testing](../README.md#testing) for authentication coverage, the simulated test environment and remaining gaps.
