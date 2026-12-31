@@ -8,9 +8,11 @@ mongo-adapter 把应用的读写请求转给 MongoDB 数据库。它可以帮老
 
 ### 非官方驱动与老驱动
 
-![老应用把查询发给同机的 adapter，由它转换请求，再通过 TLS 连接新版 MongoDB。](architecture/use-cases/driver-compatibility.svg)
+应用可以用标准的 MongoDB 连接串（URI）直接连接 mongo-adapter。在[兼容范围内](#解析模式的兼容范围与测试)，通常只需修改地址和端口，**不用改代码，也不用升级驱动**。
 
-应用通过驱动访问数据库。数据库升级或上云时，老应用往往很难更换驱动。
+mongo-adapter 可以部署在独立的服务器上，也可以像下图这样和应用部署在同一台机器上。
+
+![同机部署示例。老应用把查询发给 adapter，由它转换请求，再通过 TLS 连接新版 MongoDB。](architecture/use-cases/driver-compatibility.svg)
 
 - **能连上，却查不了数据。** [Skynet](https://github.com/cloudwu/skynet) 用 [C 和 Lua 自行实现了 MongoDB 驱动](https://github.com/cloudwu/skynet/discussions/1619)。老版 Skynet、已停止维护的 [mgo](https://github.com/go-mgo/mgo) 和部分旧版官方驱动都可能使用[新版 MongoDB 不再支持的查询协议](https://www.mongodb.com/docs/manual/legacy-opcodes/)。
 - **连不上云数据库。** MongoDB 官方托管的云数据库 [Atlas](https://www.mongodb.com/docs/atlas/driver-connection/) 要求用 TLS 加密传输。老版 Skynet 的 MongoDB 驱动没有内置 TLS，mgo 则需要[自行接入 TLS](https://pkg.go.dev/gopkg.in/mgo.v2#DialInfo)。
@@ -19,7 +21,7 @@ mongo-adapter 把应用的读写请求转给 MongoDB 数据库。它可以帮老
 - **维护后请求排队、超时。** 可用连接耗尽时，重建连接太慢会延长业务中断时间。部分[老驱动](https://pymongo.readthedocs.io/en/4.0/changelog.html)无法用 [`maxConnecting`](https://www.mongodb.com/docs/manual/administration/connection-pool-overview/) 调整同时新建的连接数。
 - **连接池参数不通用。** 例如，[官方 C++ 驱动当前的文档](https://www.mongodb.com/docs/languages/cpp/cpp-driver/current/connect/connection-pools/)未列出设置连接最长空闲时间的 `maxIdleTimeMS`。
 
-把 mongo-adapter [部署在应用所在的机器上](#老驱动与-tls)，就能转换部分旧式请求，并独立配置数据库侧的 TLS 和连接池。
+mongo-adapter 可以转换部分旧式请求，并独立配置数据库侧的 TLS 和连接池。跨机器部署时，还需[保护应用到 adapter 之间的连接](#老驱动与-tls)。
 
 ### 版本升级与数据库迁移
 
@@ -45,7 +47,7 @@ mongo-adapter 把应用的读写请求转给 MongoDB 数据库。它可以帮老
 
 **为什么要用 adapter？** 多个应用各自升级驱动，往往要分别改代码、联调和发布。把协议转换、数据库侧 TLS 和路由放在 adapter 里，各应用就能复用这些能力。在适用的场景里，这能降低改造复杂度、节省开发人天。评估收益时，也要计入多一跳的延迟、代理运维和回归测试成本。
 
-**老应用能完全不改吗？** 有些厂商软件只能使用旧版官方驱动或非官方驱动，可能完全不支持 TLS，或只支持过时的版本。只要握手、命令和登录方式兼容，就可以[让应用与 adapter 同机部署](#老驱动与-tls)，保留原有程序和驱动。通常只需调整连接地址。如果部署层能把原地址指向本机入口，应用配置也可以保持不变。
+**应用的连接串怎么改？** 例如，把 `mongodb://db.example.com:27017/shop` 改成 `mongodb://adapter.example.com:37017/shop`，数据库名仍是 `shop`。如果原地址已经指向 adapter，登录方式和连接参数也兼容，连应用配置都可以保持不变。
 
 **解析和转发模式怎么选？** 常规部署选 `parse`。如果担心命令转换影响原有业务，可以先在兼容的旧库前使用 `forward`，通过专用 TCP 连接转发原始业务报文，单独观察接入代理的影响。跨机转发需要额外的加密隧道。两种模式都可以[在线切换到解析目标](#在线切换写库)。
 
@@ -85,7 +87,7 @@ targets:
     uri: 'mongodb://db-a.example.com,db-b.example.com/?replicaSet=orders&tls=true'
 ```
 
-- **应用侧**　将两个进程放在同一台受信任主机或同一 Pod 内，用回环 TCP 做进程间通信。应用入口没有内置 TLS，需限制能访问本机明文端口的进程。如果连本机明文也不允许，需要额外的安全传输层或升级客户端。
+- **应用侧**　adapter 的应用入口没有内置 TLS。同机部署可像上例一样使用回环地址，限制能访问明文端口的进程。独立部署时，将 `listen` 设为代理所在机器的监听地址，`expose` 设为应用可访问的地址，并通过加密隧道等方式保护跨机连接。
 - **数据库侧**　由 adapter 独立启用 [Go 驱动的 TLS](https://www.mongodb.com/docs/drivers/go/v1.x/fundamentals/connections/tls/)，避免为兼容旧客户端而降低数据库的 TLS 安全要求。私有 CA 可通过 `tlsCAFile` 指定。保留[证书与主机名校验](https://www.mongodb.com/docs/manual/reference/connection-string-options/#tls-options)，并测试错误主机名或不受信任的证书会被拒绝。
 - **后量子密码迁移**　数据库侧的 TLS 能力可单独升级。例如，[Go 已支持](https://go.dev/doc/go1.24#crypto/tls)混合密钥交换 `X25519MLKEM768`，其中 ML-KEM 已由 [NIST 标准化](https://csrc.nist.gov/pubs/fips/203/final)。实际协商结果取决于构建版本、运行配置和对端能力。请逐段核实 TLS 握手选用的密钥交换组。项目尚未验证与 MongoDB 的这一组合。
 

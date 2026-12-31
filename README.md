@@ -8,9 +8,11 @@ mongo-adapter forwards read and write requests from your application to a MongoD
 
 ### Third-party and older drivers
 
-![An older application sends a query to a local adapter, which translates it and connects to a newer MongoDB server over TLS.](architecture/use-cases/driver-compatibility.svg)
+Applications can connect directly to mongo-adapter using a standard MongoDB connection string (URI). For [compatible applications](#translation-mode-compatibility-and-tests), changing the host and port is usually enough. **No code changes or driver upgrades are needed.**
 
-A driver lets an application talk to a database. Replacing it in an older application can be difficult during a MongoDB upgrade or a move to the cloud.
+You can run mongo-adapter on a separate server or on the same machine as the application, as shown below.
+
+![Same-host example. An older application sends a query to the adapter, which translates it and connects to a newer MongoDB server over TLS.](architecture/use-cases/driver-compatibility.svg)
 
 - **The connection succeeds, but queries fail.** [Skynet](https://github.com/cloudwu/skynet) has its own [MongoDB driver written in C and Lua](https://github.com/cloudwu/skynet/discussions/1619). Older Skynet releases, the unmaintained [mgo](https://github.com/go-mgo/mgo) and some older official drivers can use [query protocols that newer MongoDB servers reject](https://www.mongodb.com/docs/manual/legacy-opcodes/).
 - **The application can't connect to the cloud.** [Atlas](https://www.mongodb.com/docs/atlas/driver-connection/), MongoDB's managed cloud database service, requires TLS encryption. Older Skynet MongoDB drivers lack built-in TLS, and mgo needs a [custom connection function](https://pkg.go.dev/gopkg.in/mgo.v2#DialInfo) for TLS.
@@ -19,7 +21,7 @@ A driver lets an application talk to a database. Replacing it in an older applic
 - **Requests queue up or time out after maintenance.** When a pool runs out of available connections, slow reconnection can prolong an outage. Some [older drivers](https://pymongo.readthedocs.io/en/4.0/changelog.html) lack [`maxConnecting`](https://www.mongodb.com/docs/manual/administration/connection-pool-overview/), which controls how many connections a pool can open at once.
 - **Pool settings vary by driver.** For example, the [current C++ driver documentation](https://www.mongodb.com/docs/languages/cpp/cpp-driver/current/connect/connection-pools/) omits `maxIdleTimeMS`, the limit on how long a connection can sit idle.
 
-[Run mongo-adapter alongside the application](#legacy-drivers-and-tls) to translate supported requests and configure TLS and the database connection pool independently.
+mongo-adapter translates supported legacy requests and lets you configure TLS and the database connection pool independently. If you use a separate server, [protect the connection between the application and the adapter](#legacy-drivers-and-tls) as well.
 
 ### Version upgrades and database migrations
 
@@ -45,7 +47,7 @@ Once external replication catches up, [route a small share of queries](#read-spl
 
 **Why use an adapter?** A team maintaining several applications can implement protocol translation, database TLS and routing once. Reusing that work can save engineering days when upgrading each driver would require separate code changes and releases. Budget for the extra network hop, operating the proxy and testing each workload.
 
-**Can an old application stay unchanged?** A vendor application may be tied to an old official or third-party driver with limited or no TLS support. If its handshake, commands and login are compatible, [run the adapter alongside the application](#legacy-drivers-and-tls). You can keep the binary and driver. Usually only the endpoint changes. Even the application configuration can stay intact if the deployment already directs the original address to the local adapter.
+**How do I change the application's connection string?** For example, change `mongodb://db.example.com:27017/shop` to `mongodb://adapter.example.com:37017/shop`. The database name stays `shop`. If the original address already points to the adapter and the login method and connection options are compatible, you can keep the application configuration unchanged.
 
 **Which mode should I use?** Start with `parse` for normal operation. If you want to measure the effect of introducing the proxy before translating commands, use `forward` with a compatible source. It relays business frames over dedicated TCP sockets. Protect remote traffic with an external encrypted tunnel. You can [switch to a parsed destination](#live-writer-change) from either mode.
 
@@ -85,7 +87,7 @@ targets:
     uri: 'mongodb://db-a.example.com,db-b.example.com/?replicaSet=orders&tls=true'
 ```
 
-- **Application connection.** Run both processes on a trusted host or in the same pod. The application listener has no built-in TLS. Restrict access to the plaintext loopback socket. If local plaintext is prohibited, add a protected transport or upgrade the client.
+- **Application connection.** The adapter's application listener has no built-in TLS. On a shared host, use loopback as shown above and restrict access to the plaintext port. On a separate server, set `listen` to the adapter's local bind address and `expose` to an address the application can reach. Protect traffic between hosts with an encrypted tunnel or equivalent transport.
 - **Database connection.** Enable [Go driver TLS](https://www.mongodb.com/docs/drivers/go/v1.x/fundamentals/connections/tls/) so the database can retain its TLS policy even when the old client cannot meet it. For a private CA, specify `tlsCAFile`. Keep [certificate and hostname validation](https://www.mongodb.com/docs/manual/reference/connection-string-options/#tls-options) enabled. Test that connections with a wrong hostname or untrusted certificate fail.
 - **Post-quantum migration.** You can update the adapter's TLS stack independently. For example, [Go supports](https://go.dev/doc/go1.24#crypto/tls) hybrid `X25519MLKEM768` key exchange using [NIST-standardized ML-KEM](https://csrc.nist.gov/pubs/fips/203/final). What a connection negotiates depends on the build, runtime settings and peer. Verify the negotiated group on each TLS hop. The project has not verified this combination with MongoDB.
 
