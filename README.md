@@ -144,7 +144,7 @@ Each query goes to one database. During a drill, also restore a backup in an iso
 
 **Which mode should I use?** Start with `parse` for normal operation. If you want to measure the effect of introducing the proxy before translating commands, use `forward` with a compatible source. It relays business frames over dedicated TCP sockets. Protect remote traffic with an external encrypted tunnel. You can [switch to a parsed destination](#live-writer-change) from either mode.
 
-**Does the adapter guarantee zero downtime?** No. New writes may [briefly wait](#what-happens-to-a-write-during-the-switch) and [active transactions can be interrupted](#transactions-during-a-writer-change). To keep the application online, coordinate all writers, verify that the old database has stopped accepting writes and the new one has caught up, and rehearse timeouts and recovery.
+**Does the adapter guarantee zero downtime?** It offers a limited guarantee. The adapter can switch writers online while applications keep the same connection address. New writes may [briefly wait](#what-happens-to-a-write-during-the-switch) and [active transactions can be interrupted](#transactions-during-a-writer-change). To keep the application online, coordinate all writers, verify that the old database has stopped accepting writes and the new one has caught up, and rehearse timeouts and recovery.
 
 **If the standby serves reads, can it take over?** You still need to check replication progress, write permissions and capacity under a realistic workload. The adapter never promotes a standby automatically.
 
