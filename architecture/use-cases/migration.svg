@@ -1,0 +1,100 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 620" width="1120" height="620" role="img" aria-labelledby="title desc">
+  <title id="title">在线迁移与版本升级 · Online migration and upgrades</title>
+  <desc id="desc">The application keeps one endpoint. Only the old target receives business writes before cutover, and only the new one afterward. An external tool copies and replicates data. Operators fence writes and verify replication before changing the writer.</desc>
+  <defs>
+    <style>
+      text { font-family: Arial, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; font-size: 19px; fill: #142f45 }
+      .heading { font-size: 29px; font-weight: bold }
+      .name { font-size: 23px; font-weight: bold }
+      .sub { fill: #476176; font-size: 17px }
+      .code { font-family: Menlo, Consolas, monospace; font-size: 18px }
+      .blue { fill: #2756ac }
+      .teal { fill: #006e62 }
+      .purple { fill: #6a4298 }
+      .white { fill: #fff }
+    </style>
+    <marker id="ink" orient="auto" markerWidth="5" markerHeight="5" refX="4" refY="2.5"><path d="M0 0 5 2.5 0 5Z" fill="#476176"/></marker>
+    <marker id="blue" orient="auto" markerWidth="5" markerHeight="5" refX="4" refY="2.5"><path d="M0 0 5 2.5 0 5Z" fill="#3262bb"/></marker>
+    <marker id="teal" orient="auto" markerWidth="5" markerHeight="5" refX="4" refY="2.5"><path d="M0 0 5 2.5 0 5Z" fill="#008474"/></marker>
+    <marker id="purple" orient="auto" markerWidth="5" markerHeight="5" refX="4" refY="2.5"><path d="M0 0 5 2.5 0 5Z" fill="#8055ae"/></marker>
+    <g id="db" stroke-width="3">
+      <path d="M-48 13v52a48 14 0 0 0 96 0v-52"/>
+      <ellipse cy="13" rx="48" ry="14"/>
+      <path d="M-48 39a48 14 0 0 0 96 0" fill="none"/>
+    </g>
+  </defs>
+  <rect width="1120" height="620" fill="#fff"/>
+  <text x="34" y="54" class="heading teal">02A</text>
+  <text x="116" y="54" class="heading">在线迁移与版本升级</text>
+  <text x="1086" y="53" text-anchor="end" class="name teal">Online migration and upgrades</text>
+  <path d="M34 78H1086" stroke="#d6e2eb" stroke-width="2"/>
+  <g text-anchor="middle">
+    <!-- The data and management paths remain separate. -->
+    <rect x="34" y="115" width="182" height="125" rx="12" fill="#f5f8fe" stroke="#aec5e9" stroke-width="2"/>
+    <g stroke="#2756ac" fill="none" stroke-width="3" stroke-linejoin="round">
+      <rect x="102" y="132" width="46" height="31" rx="4"/>
+      <path d="M102 141h46m-32 6-5 5 5 5m5 0h9"/>
+    </g>
+    <text x="125" y="196" class="name">业务应用</text>
+    <text x="125" y="222" class="sub">Application</text>
+    <path d="M216 177H397" stroke="#476176" stroke-width="3" marker-end="url(#ink)"/>
+    <text x="308" y="159">固定入口</text>
+    <text x="308" y="206" class="sub">Stable endpoint</text>
+    <text x="308" y="229" class="sub">Loopback TCP</text>
+
+    <rect x="34" y="342" width="182" height="125" rx="12" fill="#f3f6f9" stroke="#becdda" stroke-width="2"/>
+    <g stroke="#476176" stroke-width="3" fill="#fff">
+      <path d="M101 363h48m-48 12h48m-48 12h48"/>
+      <circle cx="115" cy="363" r="4"/><circle cx="136" cy="375" r="4"/><circle cx="121" cy="387" r="4"/>
+    </g>
+    <text x="125" y="423" class="name">本机管理端</text>
+    <text x="125" y="449" class="sub">Local operator</text>
+    <path d="M216 404H397" stroke="#476176" stroke-width="3" marker-end="url(#ink)"/>
+    <text x="308" y="386" class="code">POST /reload</text>
+    <text x="308" y="433" class="sub">Bearer token</text>
+
+    <rect x="401" y="115" width="250" height="352" rx="12" fill="#13354a"/>
+    <text x="526" y="166" class="name white">mongo-adapter</text>
+    <path d="M431 192H621M431 355H621" stroke="#55758a"/>
+    <text x="526" y="234" class="code" style="fill:#75e5cd">write-target</text>
+    <text x="526" y="274" class="white" font-weight="bold">legacy</text>
+    <path d="M526 286v16m-7-7 7 7 7-7" stroke="#75e5cd" fill="none" stroke-width="2.5"/>
+    <text x="526" y="327" class="white" font-weight="bold">upgraded</text>
+    <text x="526" y="400" class="white">始终只选一个写库</text>
+    <text x="526" y="430" class="white">One writer at a time</text>
+
+    <!-- These are successive writer routes. Only external replication links the deployments. -->
+    <path d="M651 177H929" stroke="#3262bb" stroke-width="3" marker-end="url(#blue)"/>
+    <text x="786" y="156" class="blue" font-weight="bold">切换前 · Before</text>
+    <text x="786" y="206" class="code blue">parse + TLS</text>
+    <text x="786" y="232" class="sub">or forward + TLS tunnel</text>
+    <use href="#db" x="982" y="114" stroke="#3262bb" fill="#edf3ff"/>
+    <text x="982" y="227" class="name blue">旧库 · legacy</text>
+
+    <path d="M982 243V342" stroke="#8055ae" stroke-width="3" stroke-dasharray="8 6" marker-end="url(#purple)"/>
+    <text x="953" y="281" text-anchor="end" class="purple" font-weight="bold">外部工具 · 全量复制和增量同步</text>
+    <text x="953" y="309" text-anchor="end" class="purple">External copy + CDC over TLS</text>
+
+    <path d="M651 404H929" stroke="#008474" stroke-width="3" marker-end="url(#teal)"/>
+    <text x="786" y="383" class="teal" font-weight="bold">切换后 · After</text>
+    <text x="786" y="433" class="code teal">parse + TLS</text>
+    <use href="#db" x="982" y="348" stroke="#007968" fill="#e1f5ef"/>
+    <text x="982" y="461" class="name teal">新库 · upgraded</text>
+  </g>
+
+  <!-- Operator workflow, including the external fence. -->
+  <path d="M34 508H1086" stroke="#bed5d5" stroke-width="3"/>
+  <g text-anchor="middle">
+    <g fill="#006e62">
+      <circle cx="121" cy="508" r="17"/><circle cx="335" cy="508" r="17"/><circle cx="549" cy="508" r="17"/>
+      <circle cx="763" cy="508" r="17"/><circle cx="977" cy="508" r="17"/>
+    </g>
+    <text x="121" y="515" class="white">1</text><text x="335" y="515" class="white">2</text>
+    <text x="549" y="515" class="white">3</text><text x="763" y="515" class="white">4</text><text x="977" y="515" class="white">5</text>
+    <text x="121" y="558">先接入旧库</text><text x="121" y="586" class="sub">Route to source</text>
+    <text x="335" y="558">同步并试读</text><text x="335" y="586" class="sub">Sync and test reads</text>
+    <text x="549" y="558">暂存新写，核对位点</text><text x="549" y="586" class="sub">Fence and verify CDC</text>
+    <text x="763" y="558">切换、核实、放行</text><text x="763" y="586" class="sub">Switch, check, release</text>
+    <text x="977" y="558">验收并准备回切</text><text x="977" y="586" class="sub">Verify and plan rollback</text>
+  </g>
+</svg>

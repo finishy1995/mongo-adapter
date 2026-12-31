@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 656" width="1120" height="656" role="img" aria-labelledby="title desc">
+  <title id="title">读扩容与灾备演练 · Read scaling and standby drills</title>
+  <desc id="desc">Each eligible initial read goes to one target. In this example the writer gets 60 percent, a read target gets 30 percent and the standby gets 10 percent. Writes and transactions stay on the writer. Comparing the same read across targets is planned.</desc>
+  <defs>
+    <style>
+      text { font-family: Arial, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; font-size: 19px; fill: #142f45 }
+      .heading { font-size: 29px; font-weight: bold }
+      .name { font-size: 23px; font-weight: bold }
+      .sub { fill: #476176; font-size: 17px }
+      .blue { fill: #2756ac }
+      .teal { fill: #006e62 }
+      .purple { fill: #6a4298 }
+      .white { fill: #fff }
+    </style>
+    <marker id="blue" orient="auto" markerWidth="5" markerHeight="5" refX="4" refY="2.5"><path d="M0 0 5 2.5 0 5Z" fill="#3262bb"/></marker>
+    <marker id="teal" orient="auto" markerWidth="5" markerHeight="5" refX="4" refY="2.5"><path d="M0 0 5 2.5 0 5Z" fill="#008474"/></marker>
+    <g id="db" stroke-width="2.5">
+      <path d="M-28 8v44a28 9 0 0 0 56 0V8"/>
+      <ellipse cy="8" rx="28" ry="9"/>
+      <path d="M-28 30a28 9 0 0 0 56 0" fill="none"/>
+    </g>
+  </defs>
+  <rect width="1120" height="656" fill="#fff"/>
+  <text x="34" y="54" class="heading teal">03</text>
+  <text x="116" y="54" class="heading">读扩容与灾备演练</text>
+  <text x="1086" y="53" text-anchor="end" class="name teal">Read scaling and standby drills</text>
+  <path d="M34 78H1086" stroke="#d6e2eb" stroke-width="2"/>
+
+  <!-- Two classes of traffic. Only the lower one enters the weighted schedule. -->
+  <g text-anchor="middle">
+    <rect x="34" y="108" width="272" height="92" rx="12" fill="#f5f8fe" stroke="#aec5e9" stroke-width="2"/>
+    <text x="170" y="149" font-weight="bold">写入、事务、DDL</text>
+    <text x="170" y="177" class="sub">Writes, transactions, DDL</text>
+    <path d="M306 151H371" stroke="#3262bb" stroke-width="3" marker-end="url(#blue)"/>
+    <path d="M615 151H802" stroke="#3262bb" stroke-width="3" marker-end="url(#blue)"/>
+
+    <rect x="34" y="252" width="272" height="150" rx="12" fill="#effaf7" stroke="#9ccfc2" stroke-width="2"/>
+    <text x="170" y="293" font-weight="bold">可分流的初始查询</text>
+    <text x="170" y="321" class="sub">Eligible initial reads</text>
+    <text x="170" y="367" class="teal">find, count, distinct, …</text>
+    <path d="M306 327H371" stroke="#008474" stroke-width="3" marker-end="url(#teal)"/>
+    <rect x="375" y="108" width="240" height="314" rx="12" fill="#13354a"/>
+    <text x="495" y="148" class="name white">mongo-adapter</text>
+    <text x="495" y="182" style="fill:#a9ccff">write-target</text>
+    <text x="495" y="215" class="white">只走写库 · Writer only</text>
+    <path d="M403 246H587" stroke="#55758a"/>
+    <text x="495" y="296" style="fill:#75e5cd">read-percent</text>
+    <text x="495" y="338" class="white">按权重选一个目标</text>
+    <text x="495" y="370" class="white">Pick one by weight</text>
+
+    <g stroke="#008474" fill="none" stroke-width="3" marker-end="url(#teal)">
+      <path d="M615 271H654Q666 271 666 259V213Q666 201 678 201H802"/>
+      <path d="M615 327H802"/>
+      <path d="M615 383H654Q666 383 666 395V461Q666 473 678 473H802"/>
+    </g>
+    <text x="735" y="188" class="name teal">60%</text>
+    <text x="735" y="228" class="sub">余量 · Balance</text>
+    <text x="735" y="312" class="name teal">30%</text>
+    <text x="735" y="458" class="name teal">10%</text>
+  </g>
+  <g stroke-width="2">
+    <rect x="806" y="108" width="280" height="122" rx="12" fill="#f5f8fe" stroke="#aec5e9"/>
+    <rect x="806" y="270" width="280" height="114" rx="12" fill="#effaf7" stroke="#9ccfc2"/>
+    <rect x="806" y="416" width="280" height="114" rx="12" fill="#effaf7" stroke="#9ccfc2"/>
+  </g>
+  <use href="#db" x="857" y="139" stroke="#3262bb" fill="#edf3ff"/>
+  <text x="915" y="164" class="name blue">写库</text><text x="915" y="194">Writer</text>
+  <use href="#db" x="857" y="297" stroke="#007968" fill="#e1f5ef"/>
+  <text x="915" y="322" class="name teal">扩展读库</text><text x="915" y="352">Read target</text>
+  <use href="#db" x="857" y="443" stroke="#007968" fill="#e1f5ef"/>
+  <text x="915" y="468" class="name teal">灾备库</text><text x="915" y="498">Standby</text>
+
+  <path d="M36 457v57" stroke="#008474" stroke-width="5"/>
+  <text x="56" y="479" font-weight="bold">读库探测失败时，它负责的新读回到写库。</text>
+  <text x="56" y="508" class="sub">If a reader fails its probe, its new reads go to the writer.</text>
+  <!-- No live route leads to this proposed feature. -->
+  <rect x="34" y="556" width="1052" height="76" rx="10" fill="#faf7ff" stroke="#9070b5" stroke-width="2" stroke-dasharray="7 6"/>
+  <text x="61" y="602" class="name purple">待实现 · Planned</text>
+  <path d="M283 573v42" stroke="#bea8d9" stroke-width="2"/>
+  <text x="311" y="587" class="purple" font-weight="bold">跨库校验读 · 在不同目标上执行同一查询，比较结果</text>
+  <text x="311" y="614" class="sub">Compare results of the same query across targets.</text>
+</svg>

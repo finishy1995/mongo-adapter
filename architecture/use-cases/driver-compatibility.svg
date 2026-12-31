@@ -1,0 +1,75 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 492" width="1120" height="492" role="img" aria-labelledby="title desc">
+  <title id="title">旧驱动连接新版 MongoDB · Legacy drivers and modern MongoDB</title>
+  <desc id="desc">The application sends a legacy query to a local adapter over plaintext loopback. The adapter runs find through a separate TLS connection and returns an OP_REPLY to the client.</desc>
+  <defs>
+    <style>
+      text { font-family: Arial, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; font-size: 19px; fill: #142f45 }
+      .heading { font-size: 29px; font-weight: bold }
+      .name { font-size: 23px; font-weight: bold }
+      .sub { fill: #476176; font-size: 17px }
+      .wire { font-family: Menlo, Consolas, monospace; font-size: 19px; font-weight: bold }
+      .blue { fill: #2756ac }
+      .teal { fill: #006e62 }
+      .white { fill: #fff }
+    </style>
+    <marker id="blue" orient="auto" markerWidth="5" markerHeight="5" refX="4" refY="2.5"><path d="M0 0 5 2.5 0 5Z" fill="#3262bb"/></marker>
+    <marker id="teal" orient="auto" markerWidth="5" markerHeight="5" refX="4" refY="2.5"><path d="M0 0 5 2.5 0 5Z" fill="#008474"/></marker>
+  </defs>
+  <rect width="1120" height="492" fill="#fff"/>
+  <text x="34" y="54" class="heading teal">01</text>
+  <text x="116" y="54" class="heading">旧驱动连接新版 MongoDB</text>
+  <text x="1086" y="53" text-anchor="end" class="name teal">Legacy drivers and modern MongoDB</text>
+  <path d="M34 78H1086" stroke="#d6e2eb" stroke-width="2"/>
+
+  <!-- The application and the adapter share one trusted network namespace. -->
+  <rect x="34" y="105" width="686" height="288" rx="17" fill="#f5f8fe" stroke="#819ec7" stroke-width="2" stroke-dasharray="7 6"/>
+  <text x="58" y="142" class="blue" font-weight="bold">同机部署 · Trusted host / Pod</text>
+  <text x="694" y="142" text-anchor="end" class="wire blue">127.0.0.1:37017</text>
+  <g text-anchor="middle">
+    <rect x="58" y="166" width="208" height="201" rx="12" fill="#fff" stroke="#aec5e9" stroke-width="2"/>
+    <g stroke="#2756ac" fill="none" stroke-width="3" stroke-linejoin="round" stroke-linecap="round">
+      <rect x="133" y="190" width="58" height="40" rx="5" fill="#edf3ff"/>
+      <path d="M133 201H191M148 211l-5 5 5 5M155 221h10"/>
+    </g>
+    <text x="162" y="265" class="name">业务应用</text>
+    <text x="162" y="305">旧版或非官方驱动</text>
+    <text x="162" y="332" class="sub">Old or third-party driver</text>
+
+    <path d="M266 236H433" stroke="#3262bb" stroke-width="3" marker-end="url(#blue)"/>
+    <path d="M437 316H270" stroke="#3262bb" stroke-width="3" marker-end="url(#blue)"/>
+    <text x="351" y="220" class="wire blue">OP_QUERY</text>
+    <text x="351" y="300" class="wire blue">OP_REPLY</text>
+
+    <rect x="437" y="166" width="258" height="201" rx="12" fill="#13354a"/>
+    <text x="566" y="208" class="name white">mongo-adapter</text>
+    <text x="566" y="240" class="wire" style="fill:#75e5cd">mode: parse</text>
+    <path d="M465 260H667" stroke="#55758a"/>
+    <text x="566" y="296" class="white">协议转换 · Go 驱动池</text>
+    <text x="566" y="327" class="white">Translation + Go driver</text>
+
+    <!-- A new, independently authenticated TLS connection. -->
+    <g transform="translate(-11 0)" fill="#e4f7ef" stroke="#008474" stroke-width="3">
+      <path d="M794 151v-7a12 12 0 0 1 24 0v7" fill="none"/>
+      <rect x="787" y="151" width="38" height="28" rx="5"/>
+      <path d="M806 161v9"/>
+    </g>
+    <text x="849" y="171" class="name teal">TLS</text>
+    <path d="M695 236H952" stroke="#008474" stroke-width="3" marker-end="url(#teal)"/>
+    <path d="M953 316H699" stroke="#008474" stroke-width="3" marker-end="url(#teal)"/>
+    <text x="824" y="220" class="wire teal">find</text>
+    <text x="824" y="300" class="teal">结果 · Results</text>
+    <g fill="#e1f5ef" stroke="#007968" stroke-width="3">
+      <path d="M957 206v89a62 20 0 0 0 124 0v-89"/>
+      <ellipse cx="1019" cy="206" rx="62" ry="20" fill="#f0fbf8"/>
+      <path d="M957 235a62 20 0 0 0 124 0m-124 30a62 20 0 0 0 124 0" fill="none"/>
+    </g>
+    <text x="1019" y="355" class="name">MongoDB</text>
+    <text x="1019" y="381" class="sub">新版 · Modern</text>
+  </g>
+  <path d="M36 419v49" stroke="#3262bb" stroke-width="5"/>
+  <text x="56" y="437" class="blue" font-weight="bold">应用侧 · 仅在受信任的回环地址传输明文</text>
+  <text x="56" y="464" class="sub">Keep plaintext TCP on trusted loopback only.</text>
+  <path d="M574 419v49" stroke="#008474" stroke-width="5"/>
+  <text x="594" y="437" class="teal" font-weight="bold">数据库侧 · 独立启用 TLS，校验证书和主机名</text>
+  <text x="594" y="464" class="sub">Enable TLS and verify the certificate and hostname.</text>
+</svg>

@@ -1,8 +1,26 @@
 # mongo-adapter
 
+English · [简体中文](README.zh-CN.md)
+
 A Go proxy for MongoDB with a single writer, weighted reads and live writer changes. Applications keep one endpoint. Different client sockets can write concurrently. Each command goes to one deployment, except for cursor cleanup spanning multiple owners. The adapter never copies business writes to other targets and never promotes a reader on its own.
 
 **Upgrade notice.** This release retires adapter write replay, journals, repairs and read comparison. Arrange external replication before serving reads from another deployment. The old `mirror-queue`, `mirror-oplog`, `mirror-compare-reads` and related settings fail configuration validation. The legacy `mirror-uri` flag is now a secondary **read** destination only. No old journal is opened or replayed. Keep historical data for investigation. See [historical verification](e2e/MIRROR.md) for the previous architecture.
+
+## Use cases and FAQ
+
+[Driver compatibility](architecture/use-cases/driver-compatibility.svg) · [Migration](architecture/use-cases/migration.svg) · [Cutover timeline](architecture/use-cases/cutover.svg) · [Read routing](architecture/use-cases/read-routing.svg)
+
+**Why use an adapter?** A team maintaining several applications can implement protocol translation, database TLS and routing once. Reusing that work can save engineering days when upgrading each driver would require separate code changes and releases. Budget for the extra network hop, operating the proxy and testing each workload.
+
+**Can an old application stay unchanged?** A vendor application may be tied to an old official or third-party driver with limited or no TLS support. If its handshake, commands and login are compatible, [run the adapter alongside the application](#legacy-drivers-and-tls). You can keep the binary and driver. Usually only the endpoint changes. Even the application configuration can stay intact if the deployment already directs the original address to the local adapter.
+
+**Which mode should I use?** Start with `parse` for normal operation. If you want to measure the effect of introducing the proxy before translating commands, use `forward` with a compatible source. It relays business frames over dedicated TCP sockets. Protect remote traffic with an external encrypted tunnel. You can [switch to a parsed destination](#live-writer-change) from either mode.
+
+**Can I migrate without taking the application offline?** Keep the endpoint stable while external replication copies data and catches up. During a writer change, new ordinary writes wait in memory for up to the remaining [switch window](#what-happens-to-a-write-during-the-switch) (default `100ms`) before execution. Allow for extra latency and [interrupted transactions](#transactions-during-a-writer-change). A strict handoff needs external coordination to block all old writes and verify the final replication position.
+
+**Can I add read capacity or exercise a standby?** After verifying replication, [send a share of eligible reads](#read-splitting) to another deployment. Each initial query goes to one target. **Cross-target read comparison is planned.** Today, check consistency separately and monitor replication lag.
+
+**Do I still need to test?** Yes. Any tool, including this adapter, can have bugs. The [recorded CRUD run](e2e/RESULTS.md) passed 261 checks across seven PyMongo versions against standalone MongoDB 8.0.38. It did not exercise TLS or live migration. Rehearse your actual commands, permissions, TLS, peak load, timeouts, cutover and recovery in an isolated environment before rollout.
 
 ## Run
 
@@ -15,9 +33,34 @@ go build -o mongo-adapter .
 
 For a single parsed target you can also use `./mongo-adapter -uri='mongodb://127.0.0.1:27017' -listen=127.0.0.1:37017 -expose=127.0.0.1:37017`. A single target uses the same transaction and reload logic as a multi-target setup.
 
+### Legacy drivers and TLS
+
+![A local adapter converts an old driver's OP_QUERY to find over TLS and returns OP_REPLY over loopback.](architecture/use-cases/driver-compatibility.svg)
+
+In `parse` mode the adapter advertises its own address during discovery. For example, it converts a supported [legacy collection query](protocol/legacy.go) into a `find` command. A separate [Go driver pool](network/credentials.go) executes it. The adapter encodes the reply for the original client and sets `responseTo` to the request ID. Check the [supported commands](#translation-mode-compatibility-and-tests) and the wire versions your driver accepts.
+
+This example assumes a SCRAM-capable application and a database certificate signed by a trusted CA. Create the [admin token file](#configuration-reload) before startup, then [enroll the application account](#application-login) and grant it the necessary permissions on the target.
+
+```yaml
+listen: '127.0.0.1:37017'
+expose: '127.0.0.1:37017'
+http-listen: '127.0.0.1:8080'
+admin-token-file: /etc/mongo-adapter/admin.token
+auth-enabled: true
+write-target: orders
+targets:
+  - name: orders
+    mode: parse
+    uri: 'mongodb://db-a.example.com,db-b.example.com/?replicaSet=orders&tls=true'
+```
+
+- **Application connection.** Run both processes on a trusted host or in the same pod. The application listener has no built-in TLS. Restrict access to the plaintext loopback socket. If local plaintext is prohibited, add a protected transport or upgrade the client.
+- **Database connection.** Enable [Go driver TLS](https://www.mongodb.com/docs/drivers/go/v1.x/fundamentals/connections/tls/) so the database can retain its TLS policy even when the old client cannot meet it. For a private CA, specify `tlsCAFile`. Keep [certificate and hostname validation](https://www.mongodb.com/docs/manual/reference/connection-string-options/#tls-options) enabled. Test that connections with a wrong hostname or untrusted certificate fail.
+- **Post-quantum migration.** You can update the adapter's TLS stack independently. For example, [Go supports](https://go.dev/doc/go1.24#crypto/tls) hybrid `X25519MLKEM768` key exchange using [NIST-standardized ML-KEM](https://csrc.nist.gov/pubs/fips/203/final). What a connection negotiates depends on the build, runtime settings and peer. Verify the negotiated group on each TLS hop. The project has not verified this combination with MongoDB.
+
 ## Target configuration
 
-Example for migrating from a legacy deployment to two independent parsed targets. The following configuration assumes an application on a trusted network without client-side authentication. Each parsed URI can have its own service credentials.
+This migration example uses a compatible legacy source and two independent parsed targets. It assumes a trusted local application without client-side authentication and a separately secured path to the raw source. Each parsed URI can have its own service credentials. For native database TLS on the source, use `mode: parse` and add `&tls=true` to its replica set URI.
 
 ```yaml
 listen: '127.0.0.1:37017'
@@ -34,12 +77,12 @@ targets:
     priority: 100
   - name: upgraded
     mode: parse
-    uri: 'mongodb://new-a:27017,new-b:27017/?replicaSet=new'
+    uri: 'mongodb://new-a:27017,new-b:27017/?replicaSet=new&tls=true'
     priority: 50
     read-percent: 0
   - name: reporting
     mode: parse
-    uri: 'mongodb://reports:27017/?directConnection=true'
+    uri: 'mongodb://reports:27017/?directConnection=true&tls=true'
     priority: 10
     read-percent: 0
 ```
@@ -69,9 +112,15 @@ Keep endpoints distinct even through SRV records, aliases and replica set discov
 
 ### Read splitting
 
+![Each eligible initial read goes to one of three targets, with example shares of 60%, 30% and 10%. Comparing reads across targets is planned.](architecture/use-cases/read-routing.svg)
+
 After baseline verification and CDC catch-up, set `read-percent: 30` on `upgraded` and `read-percent: 10` on `reporting`. The writer receives the remaining 60%. Explicit requests of 70 and 40 become 70 and 30. A zero share is also valid for a future writer.
 
 A weighted schedule across clients assigns each eligible initial `find`, `count`, `distinct` and supported read-only `aggregate` to one target. Reserved namespaces, causal reads, unsupported commands, DDL, `$out` and `$merge` stay with the writer. If a reader fails its background probe, new reads from its share go to the writer. A command already sent to a target is never resent elsewhere. A healthy reader can lag behind CDC. Leave read shares at zero for workloads requiring immediate read-after-write visibility.
+
+**Standby drill.** Start with a small share. Watch each target's `reads`, `fallbacks` and `ok` in [`/status`](#http-monitoring) alongside latency, errors and external replication lag. Test write takeover and recovery separately. Read traffic alone cannot establish that a standby is ready to accept writes.
+
+**Cross-target comparison (planned).** The goal is to compare results of the same query on different targets. Today, use an independent tool at a common replication position or on quiescent copies. Compare keys, fields and BSON types in stable order. The bundled [compare-soak](e2e/compare-soak/main.go) only covers the Compose test workload.
 
 For split reads, the original target owns subsequent batches across sockets and writer changes. Parsed cursors use synthetic IDs tied to their pool, namespace, account and session. Each pool retains up to 256 cursors and expires idle entries after five minutes. Mixed `killCursors` lists can span owners. Keep the old deployment available until outstanding cursors finish.
 
@@ -119,11 +168,11 @@ auth-enabled: true
 targets:
   - name: orders
     mode: parse
-    uri: 'mongodb://orders-a,orders-b/?replicaSet=orders'
+    uri: 'mongodb://orders-a,orders-b/?replicaSet=orders&tls=true'
     # Each application user gets an independent authenticated pool.
   - name: reports
     mode: parse
-    uri: 'mongodb://reports/?authSource=admin'
+    uri: 'mongodb://reports/?authSource=admin&tls=true'
     username: report_reader
     password: 'REPLACE_IN_PRIVATE_CONFIG'
     read-percent: 20
@@ -133,7 +182,7 @@ targets:
 | --- | --- |
 | Parsed, no credentials | With application login enabled, use the enrolled username, password and authentication database. Without it, use an anonymous connection. |
 | Parsed, explicit credentials | Resolve username and password separately, first from target fields, then from URI user information, then from the enrolled account. With a complete target pair, all admitted clients share its privileges. Without application login, supply both fields or neither. |
-| Parsed, `authSource` specified | This URI option wins even with an inherited username or password. A fully configured pair otherwise uses the URI database or `admin`. |
+| Parsed, `authSource` specified | The URI's `authSource` wins even with an inherited username or password. A fully configured pair otherwise uses the URI database or `admin`. |
 | Forward | Keep the URI and target fields credential-free. Native authentication uses a dedicated raw socket. With application login enabled, enrollment verifies the credentials against the active forward writer. |
 
 The same precedence applies to reads, writes, retryable commands and transactions. The driver negotiates SCRAM independently for each target. A failed inherited login cannot fall back to the anonymous control pool. The adapter never copies MongoDB roles. Check grants on each deployment. See the [authentication design and tests](architecture/authenticated-cutover.md).
@@ -184,6 +233,10 @@ The independent `GET /compatibility` [rule scan](mirror/rules.go) reports comman
 
 ## Live writer change
 
+![One endpoint, successive writer routes and an external replication path. Fence, verify, switch and release before planning a return.](architecture/use-cases/migration.svg)
+
+For a version upgrade or migration between deployments, keep the application online behind a stable endpoint. Use `parse` on both sides for normal operation. To introduce the adapter in stages, start with `forward` on a compatible source and compare latency, errors and business results with direct access. The adapter still inspects commands and handles discovery. Protect all raw connections, including discovery, with an authenticated encrypted tunnel when crossing hosts. Use TLS for parsed targets and both ends of replication. Keep the management API on loopback or behind a trusted TLS terminator.
+
 | Current writer | Requested writer | Behavior |
 | --- | --- | --- |
 | `forward` | `parse` | Drain during the pause, switch at the deadline |
@@ -191,19 +244,24 @@ The independent `GET /compatibility` [rule scan](mirror/rules.go) reports comman
 | Any | A different `forward` | Use the same checks and pause. Clients without a valid raw login must reconnect when authentication is enabled. |
 | Unchanged | Same target | Apply ordinary changes immediately |
 
-1. Prepare matching data, indexes and validators. Run [MongoShake](https://github.com/alibaba/MongoShake) or another CDC tool outside the adapter. Check version support and replication lag. For a MongoDB 3.6 replica set source, evaluate MongoShake's `oplog` reader. A standalone source has no replication oplog. Validate your actual source and destination versions.
-2. Check the [administrator token](#configuration-reload). Before the switch, disable application retries, rotate the pools and complete the operator checks in [Safety scan](#safety-scan).
-3. Change `write-target: legacy` to `write-target: upgraded` in the same file. Set the old writer's read share to zero unless it will continue receiving changes. Ensure there are no independent writers and CDC is caught up. Apply the file with an empty POST.
+1. **Connect to the source.** Move clients over in batches. Keep `write-target: legacy` and all other read shares at zero. Check the [administrator token](#configuration-reload), application accounts and target permissions. Identify any writers that bypass the adapter.
+2. **Copy and catch up.** Run a full copy and continuous change data capture (CDC) outside the adapter while the source serves traffic. Check data, indexes, validators and replication lag before trial reads. Validate your versions with [MongoShake](https://github.com/alibaba/MongoShake) or your chosen tool. For a MongoDB 3.6 replica set, evaluate MongoShake's `oplog` reader. A standalone source has no replication oplog.
+3. **Fence writes and verify the final position.** Disable application retries, replace old pools, finish transactions and follow the [safety checks](#safety-scan). For a strict cutover with the stock binary, buffer new writes upstream of every adapter, block bypass writers and drain outstanding writes. Verify that the destination has applied the final source position. Keep this external fence in place through the next step.
+4. **Switch, verify and release.** Change `write-target` to `upgraded` and the old writer's read share to zero. Apply the file with an empty POST. Check `writer` and `routing.generation` in `GET /status` on every instance. If results differ or a response is lost, keep holding writes until you resolve the active routes. Verify the data and coordinate stopping the old CDC stream. Release traffic only when all instances agree and the previous writer can no longer accept application writes.
 
-```sh
-printf 'Authorization: Bearer %s\n' "$(cat /etc/mongo-adapter/admin.token)" |
-  curl --fail-with-body -X POST -H @- http://127.0.0.1:8080/reload
-curl -fsS http://127.0.0.1:8080/status
-```
+   ```sh
+   printf 'Authorization: Bearer %s\n' "$(cat /etc/mongo-adapter/admin.token)" |
+     curl --fail-with-body -X POST -H @- http://127.0.0.1:8080/reload
+   curl -fsS http://127.0.0.1:8080/status
+   ```
 
-4. Check the active writer and generation in the response. Verify final data and coordinate stopping or reversing the external CDC stream. Before any later switch, synchronize the destination from the **current** writer.
+5. **Verify and prepare for rollback.** Check application errors, tail latency and key records. Retain the old deployment for outstanding cursors. Once the new writer has received writes, synchronize the old deployment from the **current** writer and verify it before repeating the handoff in reverse.
 
 ### What happens to a write during the switch
+
+![In this 100 ms example, the old write finishes at 60 ms. A write arriving at 30 ms waits about 70 ms before execution.](architecture/use-cases/cutover.svg)
+
+This timeline illustrates one adapter. Client deadlines must also cover any external buffering and the command's execution time.
 
 The adapter validates the complete configuration and stages any new listeners and target pools. The candidate must report a writable primary before admission closes.
 
@@ -219,6 +277,7 @@ The wait holds one current request per socket and uses the normal bounded socket
 
 ### TODO
 
+- [ ] Compare results of the same read across targets, accounting for replication lag.
 - [ ] Verify per-user role enforcement against isolated authenticated replica sets.
 - [ ] Coordinate writer changes across multiple adapter instances. All instances must hold new writes and drain in-flight writes before checking the final CDC watermark. Release held writes only after a shared decision on the writer and routing generation. Prevent disconnected or restarting instances with stale configuration from writing to the previous target. Test delayed, failed and restarted instances to verify that the two targets never accept application writes concurrently.
 
@@ -298,7 +357,7 @@ go test -tags=e2e -count=1 -v -run '^TestPyMongoCRUD$/^mongo3[.]6$' ./network
 
 The runner starts a fresh standalone `mongo:8.0` container with temporary storage, publishes a random loopback port and binds the gnet adapter to `127.0.0.1:0`. Python receives only the adapter address. The runner removes the container on test cleanup. The first run may download the image, Python 3.9 and 3.12, and driver packages. Early drivers may build from source.
 
-The [client matrix and before/after results](e2e/RESULTS.md) cover four [historical driver lines](https://pymongo.readthedocs.io/en/3.12.3/changelog.html), late 2022 and 2024 releases, and the latest stable PyMongo available for Python 3.12. The [Python suite](e2e/pymongo_crud.py) checks CRUD results, error details, cursor behavior and stored documents. A command listener rejects unexpected `aggregate` calls. Counts use the `count` command because `count_documents` builds a pipeline.
+The [client matrix and before/after results](e2e/RESULTS.md) cover four [historical driver lines](https://pymongo.readthedocs.io/en/3.12.3/changelog.html), late 2022 and 2024 releases, and the latest stable PyMongo available for Python 3.12 at test time. The [Python suite](e2e/pymongo_crud.py) checks CRUD results, error details, cursor behavior and stored documents. A command listener rejects unexpected `aggregate` calls. Counts use the `count` command because `count_documents` builds a pipeline.
 
 [Deployment diagram](architecture/normal.drawio.png) · [Cross-region diagram](architecture/cross-region.drawio.png)
 

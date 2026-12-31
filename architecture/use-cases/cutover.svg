@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 590" width="1120" height="590" role="img" aria-labelledby="title desc">
+  <title id="title">单实例切换时间线 · One adapter during cutover</title>
+  <desc id="desc">Illustrative 100 ms window. The old write is confirmed at 60 ms. A write arriving at 30 ms waits about 70 ms before going to the new writer. Other sockets can read. A failed check keeps the old route.</desc>
+  <defs>
+    <style>
+      text { font-family: Arial, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; font-size: 19px; fill: #142f45 }
+      .heading { font-size: 29px; font-weight: bold }
+      .name { font-size: 23px; font-weight: bold }
+      .sub { fill: #476176; font-size: 17px }
+      .blue { fill: #2756ac }
+      .teal { fill: #006e62 }
+      .amber { fill: #8a4706 }
+      .white { fill: #fff }
+    </style>
+  </defs>
+  <rect width="1120" height="590" fill="#fff"/>
+  <text x="34" y="54" class="heading teal">02B</text>
+  <text x="116" y="54" class="heading">单实例切换时间线</text>
+  <text x="1086" y="53" text-anchor="end" class="name teal">One adapter during cutover</text>
+  <path d="M34 78H1086" stroke="#d6e2eb" stroke-width="2"/>
+
+  <!-- The interval from 0 to 100 ms is drawn to scale at 5 units/ms. -->
+  <rect x="360" y="100" width="500" height="378" rx="9" fill="#f1f5fa"/>
+  <path d="M360 170V478M860 170V478" stroke="#6a849a" stroke-width="2" stroke-dasharray="5 4"/>
+  <path d="M510 170V269M660 170V387" stroke="#abbecf" stroke-width="1.5" stroke-dasharray="4 5"/>
+  <path d="M203 170H1086m-10-6 10 6-10 6" fill="none" stroke="#476176" stroke-width="2.5"/>
+  <g text-anchor="middle">
+    <text x="274" y="125" class="blue" font-weight="bold">旧库 · Old</text>
+    <text x="610" y="125" font-weight="bold">switch-delay = 100 ms</text>
+    <text x="973" y="125" class="teal" font-weight="bold">新库 · New</text>
+    <text x="360" y="157" class="sub">0 ms</text><text x="510" y="157" class="sub">30 ms</text>
+    <text x="660" y="157" class="sub">60 ms</text><text x="860" y="157" class="sub">100 ms</text>
+    <g fill="#476176">
+      <circle cx="360" cy="170" r="4"/><circle cx="510" cy="170" r="4"/>
+      <circle cx="660" cy="170" r="4"/><circle cx="860" cy="170" r="4"/>
+    </g>
+  </g>
+
+  <text x="34" y="213" font-weight="bold">在途写入</text><text x="34" y="238" class="sub">In-flight write</text>
+  <text x="34" y="288" font-weight="bold">新到的普通写</text><text x="34" y="313" class="sub">Incoming write</text>
+  <text x="34" y="363" font-weight="bold">其他连接的读</text><text x="34" y="388" class="sub">Other sockets</text>
+  <text x="34" y="440" font-weight="bold">路由切换</text><text x="34" y="465" class="sub">Writer change</text>
+  <g text-anchor="middle">
+    <rect x="203" y="195" width="457" height="48" rx="7" fill="#2859ac"/>
+    <text x="431" y="226" class="white">旧库完成写入 · Source confirms</text>
+    <circle cx="660" cy="219" r="12" fill="#fff" stroke="#2859ac" stroke-width="3"/>
+    <path d="M654 219l4 4 8-9" stroke="#2859ac" stroke-width="3" fill="none"/>
+
+    <path d="M510 270H860V318H510Z" fill="#ffe5b4"/>
+    <text x="685" y="301" class="amber" font-weight="bold">内存等待 · Wait ~70 ms</text>
+    <path d="M860 270H1060L1086 294 1060 318H860Z" fill="#007968"/>
+    <text x="963" y="301" class="white">执行 · Execute</text>
+
+    <rect x="203" y="345" width="883" height="48" rx="7" fill="#e4f6f3"/>
+    <text x="645" y="376" class="teal">独立读可继续 · Independent reads can continue</text>
+
+    <text x="277" y="440">预检</text><text x="277" y="465" class="sub">Preflight</text>
+    <text x="510" y="440">等待旧写完成</text><text x="510" y="465" class="sub">Drain old writes</text>
+    <path d="M660 414v55" stroke="#abbecf" stroke-width="1.5"/>
+    <text x="760" y="440">复查候选库</text><text x="760" y="465" class="sub">Recheck target</text>
+    <text x="973" y="440" class="teal" font-weight="bold">通过后发布新路由</text><text x="973" y="465" class="sub">Publish on success</text>
+  </g>
+  <path d="M36 510v52" stroke="#b9640b" stroke-width="5"/>
+  <text x="56" y="530" class="amber" font-weight="bold">检查失败时保留旧路由，等待中的普通写回到旧库。已中断的事务不会恢复。</text>
+  <text x="56" y="558" class="sub">If checks fail, held writes resume on the old writer. Interrupted transactions stay invalid.</text>
+</svg>
