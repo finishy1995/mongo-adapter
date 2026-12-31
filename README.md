@@ -73,7 +73,9 @@ If you want to test the adapter before enabling command translation in `parse` m
 
 `GET /compatibility` flags changes in MongoDB behavior across releases. The same query can return different results even when you connect directly to the new database. Find the relevant code, check the expected results on both versions and adjust the application's queries or processing logic as needed.
 
-After catch-up, set `read-percent` on `upgraded` to `5` and call [`POST /reload`](#configuration-reload) to send it 5% of eligible queries. Read-only queries leave data unchanged but can return stale results. If problems appear, reset the share to `0` and reload. The old database now serves 100% of new queries. Existing cursors continue on their original targets.
+After catch-up, you can set `read-percent` on `upgraded` to `5` and call [`POST /reload`](#configuration-reload) to send it 5% of eligible queries. **5% is just a suggested starting point.** Raise or lower the share as often as needed based on business requirements, latency and error rates. Call `POST /reload` after each change to apply it.
+
+Read-only queries leave data unchanged but can return stale results. If problems appear, reset the share to `0` and reload. The old database now serves 100% of new queries. Existing cursors continue on their original targets.
 
 **Step 4. Keep CDC running while switching writes**
 
