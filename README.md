@@ -2,9 +2,7 @@
 
 English · [简体中文](README.zh-CN.md)
 
-A Go proxy for MongoDB with a single writer, weighted reads and live writer changes. Applications keep one endpoint. Different client sockets can write concurrently. Each command goes to one deployment, except for cursor cleanup spanning multiple owners. The adapter never copies business writes to other targets and never promotes a reader on its own.
-
-**Upgrade notice.** This release retires adapter write replay, journals, repairs and read comparison. Arrange external replication before serving reads from another deployment. The old `mirror-queue`, `mirror-oplog`, `mirror-compare-reads` and related settings fail configuration validation. The legacy `mirror-uri` flag is now a secondary **read** destination only. No old journal is opened or replayed. Keep historical data for investigation. See [historical verification](e2e/MIRROR.md) for the previous architecture.
+mongo-adapter forwards read and write requests from your application to a MongoDB database. It can help older applications work with newer versions of MongoDB and let you keep the same connection address when you move the database to a new server.
 
 ## Use cases and FAQ
 
