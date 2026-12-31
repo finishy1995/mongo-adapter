@@ -6,13 +6,9 @@ mongo-adapter 把应用的读写请求转给 MongoDB 数据库。它可以帮老
 
 ## 适用场景
 
+遇到以下任一问题，都可以参考对应场景的解决方案。
+
 ### 非官方驱动与老驱动
-
-应用可以用标准的 MongoDB 连接串（URI）直接连接 mongo-adapter。在[兼容范围内](#解析模式的兼容范围与测试)，通常只需修改地址和端口，**不用改代码，也不用升级驱动**。
-
-mongo-adapter 可以部署在独立的服务器上，也可以像下图这样和应用部署在同一台机器上。
-
-![同机部署示例。老应用把查询发给 adapter，由它转换请求，再通过 TLS 连接新版 MongoDB。](architecture/use-cases/driver-compatibility.svg)
 
 - **能连上，却查不了数据。** [Skynet](https://github.com/cloudwu/skynet) 用 [C 和 Lua 自行实现了 MongoDB 驱动](https://github.com/cloudwu/skynet/discussions/1619)。老版 Skynet、已停止维护的 [mgo](https://github.com/go-mgo/mgo) 和部分旧版官方驱动都可能使用[新版 MongoDB 不再支持的查询协议](https://www.mongodb.com/docs/manual/legacy-opcodes/)。
 - **连不上云数据库。** MongoDB 官方托管的云数据库 [Atlas](https://www.mongodb.com/docs/atlas/driver-connection/) 要求用 TLS 加密传输。老版 Skynet 的 MongoDB 驱动没有内置 TLS，mgo 则需要[自行接入 TLS](https://pkg.go.dev/gopkg.in/mgo.v2#DialInfo)。
@@ -21,21 +17,31 @@ mongo-adapter 可以部署在独立的服务器上，也可以像下图这样和
 - **维护后请求排队、超时。** 可用连接耗尽时，重建连接太慢会延长业务中断时间。部分[老驱动](https://pymongo.readthedocs.io/en/4.0/changelog.html)无法用 [`maxConnecting`](https://www.mongodb.com/docs/manual/administration/connection-pool-overview/) 调整同时新建的连接数。
 - **连接池参数不通用。** 例如，[官方 C++ 驱动当前的文档](https://www.mongodb.com/docs/languages/cpp/cpp-driver/current/connect/connection-pools/)未列出设置连接最长空闲时间的 `maxIdleTimeMS`。
 
-mongo-adapter 可以转换这些旧式请求，并独立配置数据库侧的 TLS 和连接池。跨机器部署时，还需[保护应用到 adapter 之间的连接](#老驱动与-tls)。
+**保留原有驱动，让 adapter 转换请求**
+
+应用可以用标准的 MongoDB 连接串（URI）直接连接 mongo-adapter。在[兼容范围内](#解析模式的兼容范围与测试)，通常只需修改地址和端口，**不用改代码，也不用升级驱动**。mongo-adapter 可以转换这些旧式请求，并独立配置数据库侧的 TLS 和连接池。
+
+![同机部署示例。老应用把查询发给 adapter，由它转换请求，再通过 TLS 连接新版 MongoDB。](architecture/use-cases/driver-compatibility.svg)
+
+图中应用和 adapter 部署在同一台机器上。adapter 也可以部署在独立服务器上，此时还需[保护应用到 adapter 之间的连接](#老驱动与-tls)。
 
 ### 版本升级与数据库迁移
-
-![应用始终连接同一个地址。外部工具同步数据，adapter 在切换前写旧库，切换后写新库。](architecture/use-cases/migration.svg)
 
 - **不知道哪些代码要改。** 版本说明列出了变化，却很难看出哪些应用、哪些查询会受影响。
 - **查询成功，结果却变了。** 例如从 [MongoDB 8.0](https://www.mongodb.com/docs/manual/release-notes/8.0-compatibility/) 开始，查询 `null` 不再匹配旧数据中的 `undefined` 值，同一张报表可能少算几笔。
 - **迁移要求零停机。** 复制数据期间，旧库还在接收新订单。切换时既要确保新库收到了最后一笔订单，又要避免所有应用同时改地址、重启。
 
+**通过 adapter 先试读新库，再切换写入**
+
 mongo-adapter 可以同时连接多个 MongoDB 集群，每个集群都是一个目标（target）。**同一时间只有一个目标接收业务写入，其他目标都可以按比例分担读请求。** 迁移时，可以先用 [MongoShake](https://github.com/alibaba/MongoShake) 等外部工具把数据从旧库同步到新库。旧库继续处理全部读写，应用可以分批接入 adapter。
 
 接入后，通过 [`GET /compatibility`](#安全扫描) 查看哪些库、集合和命令可能受版本变化影响，再回到应用代码里核对。等新库追平后，先让它承接一小部分真实查询，验证通过后再[在线切换写库](#在线切换写库)。试读和切换期间，应用始终使用同一个连接地址。
 
+![应用始终连接同一个地址。外部工具同步数据，adapter 在切换前写旧库，切换后写新库。](architecture/use-cases/migration.svg)
+
 ![02B 单实例切换时间线。以 100 毫秒窗口为例，旧写在第 60 毫秒完成，第 30 毫秒到达的普通写等待约 70 毫秒后发往新库。](architecture/use-cases/cutover.svg)
+
+图 02B 中的 100 毫秒是单个 adapter 的[切换窗口](#切换窗口内的请求)。新库是否已追平，需要通过同步工具另行确认。
 
 <details>
 <summary>展开查看从同步到回切的五步图解</summary>
@@ -68,7 +74,7 @@ mongo-adapter 可以同时连接多个 MongoDB 集群，每个集群都是一个
 
 确认全量复制完成、增量同步能持续追平、业务兼容性问题已解决，再按[切换检查清单](#在线切换写库)操作。统一暂存新写入，阻止绕过 adapter 的写入，等旧库最后一笔写入也同步到新库。
 
-**切换期间保持旧库到新库的 CDC 运行。** 将 `write-target` 改为 `upgraded`，把所有目标的 `read-percent` 设为 `0`，再调用 `POST /reload`。这样，新的读写请求就会一起切到新库。逐个检查 `GET /status`，确认所有实例都指向新写库后，再调整同步方向。图 02B 中的 100 毫秒只表示单个 adapter 的切换窗口，不能用来判断同步是否追平。
+**切换期间保持旧库到新库的 CDC 运行。** 将 `write-target` 改为 `upgraded`，把所有目标的 `read-percent` 设为 `0`，再调用 `POST /reload`。这样，新的读写请求就会一起切到新库。逐个检查 `GET /status`，确认所有实例都指向新写库后，再调整同步方向。
 
 **第五步　反向同步，验收并准备回切**
 
@@ -84,13 +90,17 @@ mongo-adapter 可以同时连接多个 MongoDB 集群，每个集群都是一个
 
 ### 读扩容与灾备演练
 
+- **跨云或异地分析。** 一般可以增加只读节点来[分担查询](https://www.mongodb.com/docs/manual/core/read-preference/)。如果主库在 AWS，分析团队在阿里云或其他地区跑报表，可能还需要就近查询一份独立的数据副本。
+- **备份能恢复吗？** 能恢复到什么时间点？恢复后，应用还能正常读写吗？
+- **读到的内容和主库一致吗？** 例如，同一笔订单在两边的金额和状态是否相同？
+
+**让 adapter 把部分查询分给读库或灾备库**
+
+外部工具同步数据后，可以让 mongo-adapter [按比例分配查询](#读分流)。先让读库或灾备库承接少量真实查询，观察响应时间和错误率，再决定是否提高比例。写入和事务仍由写库处理。
+
 ![符合条件的查询按比例分给写库、扩展读库和灾备库。写入和事务仍走写库。](architecture/use-cases/read-routing.svg)
 
-- **跨云或异地分析。** 一般可以增加只读节点来[分担查询](https://www.mongodb.com/docs/manual/core/read-preference/)。如果主库在 AWS，分析团队在阿里云或其他地区跑报表，可能还需要就近查询一份独立的数据副本。
-- **备份能恢复吗？** 要在隔离环境里实际恢复一次，确认能恢复到什么时间点，再用业务账号试读、试写。
-- **读到的内容和主库一致吗？** 例如，同一笔订单在两边的金额和状态是否相同？比对时要确保两边的数据对应同一时间点。
-
-外部工具同步数据后，可以让 mongo-adapter [把少量查询分给读库或灾备库](#读分流)，观察响应时间和错误率。每次查询只发往一个库，恢复、写入测试和跨库结果比对需要另行完成。
+每次查询只发往一个库。灾备演练时，还要在隔离环境里恢复备份，确认恢复时间点，用业务账号试读、试写，并另行比对同一时间点两边的数据。
 
 ## 常见问题
 

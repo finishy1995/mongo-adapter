@@ -6,13 +6,9 @@ mongo-adapter forwards read and write requests from your application to a MongoD
 
 ## Use cases
 
+If any one of the following problems sounds familiar, consider the approach in that section.
+
 ### Third-party and older drivers
-
-Applications can connect directly to mongo-adapter using a standard MongoDB connection string (URI). For [compatible applications](#translation-mode-compatibility-and-tests), changing the host and port is usually enough. **No code changes or driver upgrades are needed.**
-
-You can run mongo-adapter on a separate server or on the same machine as the application, as shown below.
-
-![Same-host example. An older application sends a query to the adapter, which translates it and connects to a newer MongoDB server over TLS.](architecture/use-cases/driver-compatibility.svg)
 
 - **The connection succeeds, but queries fail.** [Skynet](https://github.com/cloudwu/skynet) has its own [MongoDB driver written in C and Lua](https://github.com/cloudwu/skynet/discussions/1619). Older Skynet releases, the unmaintained [mgo](https://github.com/go-mgo/mgo) and some older official drivers can use [query protocols that newer MongoDB servers reject](https://www.mongodb.com/docs/manual/legacy-opcodes/).
 - **The application can't connect to the cloud.** [Atlas](https://www.mongodb.com/docs/atlas/driver-connection/), MongoDB's managed cloud database service, requires TLS encryption. Older Skynet MongoDB drivers lack built-in TLS, and mgo needs a [custom connection function](https://pkg.go.dev/gopkg.in/mgo.v2#DialInfo) for TLS.
@@ -21,21 +17,31 @@ You can run mongo-adapter on a separate server or on the same machine as the app
 - **Requests queue up or time out after maintenance.** When a pool runs out of available connections, slow reconnection can prolong an outage. Some [older drivers](https://pymongo.readthedocs.io/en/4.0/changelog.html) lack [`maxConnecting`](https://www.mongodb.com/docs/manual/administration/connection-pool-overview/), which controls how many connections a pool can open at once.
 - **Pool settings vary by driver.** For example, the [current C++ driver documentation](https://www.mongodb.com/docs/languages/cpp/cpp-driver/current/connect/connection-pools/) omits `maxIdleTimeMS`, the limit on how long a connection can sit idle.
 
-mongo-adapter translates these legacy requests and lets you configure TLS and the database connection pool independently. If you use a separate server, [protect the connection between the application and the adapter](#legacy-drivers-and-tls) as well.
+**Keep the existing driver and let the adapter translate requests**
+
+Applications can connect directly to mongo-adapter using a standard MongoDB connection string (URI). For [compatible applications](#translation-mode-compatibility-and-tests), changing the host and port is usually enough. **No code changes or driver upgrades are needed.** The adapter translates these legacy requests and lets you configure TLS and the database connection pool independently.
+
+![Same-host example. An older application sends a query to the adapter, which translates it and connects to a newer MongoDB server over TLS.](architecture/use-cases/driver-compatibility.svg)
+
+The diagram shows the adapter on the same machine as the application. You can also run it on a separate server and [protect the connection between the application and the adapter](#legacy-drivers-and-tls).
 
 ### Version upgrades and database migrations
-
-![The application keeps the same address while an external tool copies data. The adapter sends writes to the old database before cutover and the new one afterward.](architecture/use-cases/migration.svg)
 
 - **Which code needs to change?** Release notes describe what changed, but tracking down the affected applications and queries can take time.
 - **A query still runs but returns different results.** Starting in [MongoDB 8.0](https://www.mongodb.com/docs/manual/release-notes/8.0-compatibility/), equality checks for `null` no longer match legacy `undefined` values. The same report can now count fewer orders.
 - **The migration needs zero downtime.** Orders keep arriving while the data is being copied. The new database must receive the last order, and applications need to keep running without a coordinated restart.
 
+**Use the adapter to test reads before switching writes**
+
 mongo-adapter can connect to several MongoDB deployments, called targets. **Only one target receives application writes at a time. Any other target can serve a share of reads.** During a migration, use an external tool such as [MongoShake](https://github.com/alibaba/MongoShake) to synchronize the data. Keep reads and writes on the old database as you move applications to the adapter in batches.
 
 Use [`GET /compatibility`](#safety-scan) to identify databases, collections and commands that a version change might affect, then review the corresponding application code. Once the new database catches up, try a small share of real queries there before [switching writes online](#live-writer-change). Applications keep the same address throughout the trial and cutover.
 
+![The application keeps the same address while an external tool copies data. The adapter sends writes to the old database before cutover and the new one afterward.](architecture/use-cases/migration.svg)
+
 ![02B. In this 100 ms example on one adapter, the old write finishes at 60 ms. A write arriving at 30 ms waits about 70 ms before going to the new writer.](architecture/use-cases/cutover.svg)
+
+The 100 ms interval in figure 02B is the [switch window](#what-happens-to-a-write-during-the-switch) for a single adapter. Check your replication tool separately to confirm that the new database has caught up.
 
 <details>
 <summary>Show the five illustrated steps from initial sync to rollback</summary>
@@ -68,7 +74,7 @@ After catch-up, set `read-percent` on `upgraded` to `5` and call [`POST /reload`
 
 Once the full copy is complete, replication can keep up and compatibility issues are resolved, follow the [cutover checklist](#live-writer-change). Hold incoming writes across all applications, block bypass writers and wait until the last write to the old database reaches the new one.
 
-**Keep CDC running from old to new throughout the switch.** Change `write-target` to `upgraded`, set every `read-percent` to `0` and call `POST /reload`. New reads now follow the writer. Check `GET /status` on every adapter before changing the replication direction. The 100 ms window in figure 02B applies to one adapter. Check replication progress separately.
+**Keep CDC running from old to new throughout the switch.** Change `write-target` to `upgraded`, set every `read-percent` to `0` and call `POST /reload`. New reads now follow the writer. Check `GET /status` on every adapter before changing the replication direction.
 
 **Step 5. Reverse replication, validate and prepare for rollback**
 
@@ -84,13 +90,17 @@ To roll back, hold incoming writes again and drain writes on the new database. C
 
 ### Read scaling and disaster recovery drills
 
+- **Analytics span clouds or regions.** Adding [secondary nodes to serve reads](https://www.mongodb.com/docs/manual/core/read-preference/) often suffices. If the primary database runs on AWS and analysts run reports on Alibaba Cloud or in another region, they may need a separate copy close to them.
+- **Can you restore the backup?** How recent is the recovered data? Can the application still read and write it?
+- **Do the results match the primary?** For example, does the same order have the same amount and status on both sides?
+
+**Let the adapter route some queries to a read target or standby**
+
+Once external replication catches up, use mongo-adapter to [split reads by percentage](#read-splitting). Start with a small share of real queries and check latency and error rates before increasing it. Writes and transactions stay on the writer.
+
 ![Eligible queries are split across the writer, a read target and a standby. Writes and transactions stay on the writer.](architecture/use-cases/read-routing.svg)
 
-- **Analytics span clouds or regions.** Adding [secondary nodes to serve reads](https://www.mongodb.com/docs/manual/core/read-preference/) often suffices. If the primary database runs on AWS and analysts run reports on Alibaba Cloud or in another region, they may need a separate copy close to them.
-- **Can you restore the backup?** Restore it in an isolated environment, check how recent the recovered data is, then test reads and writes with the application's permissions.
-- **Do the results match the primary?** For example, does the same order have the same amount and status on both sides? Compare data from the same point in time.
-
-Once external replication catches up, [route a small share of queries](#read-splitting) to a read target or standby and monitor latency and errors. Each query goes to one database. Run restores, write tests and comparisons across databases separately.
+Each query goes to one database. During a drill, also restore a backup in an isolated environment, check the recovery point and test reads and writes with the application's permissions. Separately compare both databases at the same point in time.
 
 ## FAQ
 
