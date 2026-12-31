@@ -140,6 +140,8 @@ Each query goes to one database. During a drill, also restore a backup in an iso
 
 **Why use an adapter?** A team maintaining several applications can implement protocol translation, database TLS and routing once. Reusing that work can save engineering days when upgrading each driver would require separate code changes and releases. Budget for the extra network hop, operating the proxy and testing each workload.
 
+**Does adding the adapter affect performance?** Yes. When a database operation takes tens of milliseconds, the adapter typically adds only a small fraction of that time. For very fast queries or an adapter on a separate host, compare direct and proxied requests as shown in the [performance tests](#performance-tests).
+
 **How do I change the application's connection string?** For example, change `mongodb://db.example.com:27017/shop` to `mongodb://adapter.example.com:37017/shop`. The database name stays `shop`. If the original address already points to the adapter and the login method and connection options are compatible, you can keep the application configuration unchanged.
 
 **[Which mode should I use?](#compatibility)** Start with `parse` for normal operation. If you want to measure the effect of introducing the proxy before translating commands, use `forward` with a compatible source. It relays business frames over dedicated TCP sockets. Protect remote traffic with an external encrypted tunnel. You can [switch to a parsed destination](#live-writer-change) from either mode.
@@ -156,7 +158,7 @@ Use **`parse`** when a legacy driver needs translation or the database requires 
 
 | Feature | Translation (`parse`) | Forwarding (`forward`) |
 | --- | --- | --- |
-| Reads and writes | [Translate legacy requests](#requests-supported-in-translation-mode) and reply in the client's protocol. | [Relay requests unchanged](#requests-supported-in-forwarding-mode). The target must understand the original commands. |
+| Reads and writes | [Translate legacy requests](#translation-mode-limits-and-workarounds) and reply in the client's protocol. | [Relay requests unchanged](#forwarding-mode-limits-and-workarounds). The target must understand the original commands. |
 | Connections | The Go driver manages a pool configurable in each target URI. | Each application connection uses a dedicated upstream TCP connection. |
 | Database TLS | Enable TLS per target. | No built-in TLS. Use an encrypted tunnel across hosts. |
 | [Application login](#application-login) | The adapter can verify SCRAM and use the enrolled or configured account on the target. | MongoDB authenticates the client. With application login enabled, the adapter also checks enrollment. |
@@ -168,23 +170,31 @@ Use **`parse`** when a legacy driver needs translation or the database requires 
 - **Retryable writes and [transactions](#transaction-support).** Both modes preserve the application session ID and transaction number when the replica set supports them. All transaction operations use the writer. [Disable automatic write retries](#safety-scan) and finish open transactions before cutover.
 - **[Compatibility warnings](#safety-scan) and [monitoring](#http-monitoring).** Use `GET /compatibility` to find known version differences, `GET /status` to check each target and [`POST /reload`](#configuration-reload) to apply configuration changes.
 
-Neither mode provides TLS on the application listener or supports compressed messages, `OP_MSG` checksums or sharded transactions. Disable compression on the client. See [legacy drivers and TLS](#legacy-drivers-and-tls) for connection options and [testing](#testing) for the drivers, server versions and workloads exercised.
+See [testing](#testing) for the drivers, server versions and workloads exercised.
 
-### Requests supported in translation mode
+### Limitations in both modes
 
-- **Queries and cursor batches.** The adapter translates legacy collection queries from `OP_QUERY` to `find` and `OP_GET_MORE` to `getMore`. This includes raw and exhaust queries from older PyMongo versions.
-- **Legacy writes.** It translates unacknowledged `OP_INSERT`, `OP_UPDATE` and `OP_DELETE` messages. The `getLastError` shim covers only the immediately preceding legacy write on the same socket with the default acknowledgement.
-- **Commands and batch writes.** It accepts `OP_QUERY` commands on `<db>.$cmd` and `OP_MSG` with a single body plus write sequences for `insert`, `update`, `delete` and `bulkWrite`.
+- **TLS on the application listener.** The adapter does not terminate TLS. On the same host, bind the listener to `127.0.0.1`. Across hosts, protect the connection with an encrypted tunnel. If the application requires TLS, place a TLS termination proxy in front of the adapter. See [legacy drivers and TLS](#legacy-drivers-and-tls).
+- **Compressed client messages.** Disable network compression in the client. For [PyMongo](https://www.mongodb.com/docs/languages/python/pymongo-driver/current/connect/connection-options/network-compression/), remove settings such as `compressors=zlib` from the URI and omit `compressors` from `MongoClient`. Reconnect after changing the options.
+- **Checksummed `OP_MSG` requests.** If your client has a message checksum option, turn it off for connections to the adapter. Custom clients must clear the [`checksumPresent` flag](https://www.mongodb.com/docs/manual/reference/mongodb-wire-protocol/) and omit the trailing checksum. If checksums are mandatory, connect directly to the database.
+- **Transactions on sharded clusters.** Bypass the adapter and run the entire transaction through the cluster's [`mongos`](https://www.mongodb.com/docs/manual/core/sharded-cluster-query-router/). For replica sets, see [transaction support](#transaction-support).
 
-The upstream driver embeds write sequences in one BSON command. To leave room for command metadata and array keys, the handshake advertises at most 16 MiB + 16 KiB per message and 1,000 operations per batch. Drivers can split larger writes. Smaller upstream limits still apply. Support for legacy opcodes is limited to the cases described here. The legacy `getnonce` reply provides no authentication.
+**Direct connections do not follow the adapter's writer changes.** Include these applications in the [cutover plan](#live-writer-change).
 
-Translation normally supplies its own upstream sessions. On parsed routes, retryable writes and explicit transactions preserve the application's session UUID and transaction number using the pinned v1 driver's version-specific `XSession` interface. The driver does not guarantee [`RunCommand` behavior for transaction fields](https://pkg.go.dev/go.mongodb.org/mongo-driver@v1.17.4/mongo#Database.RunCommand). Recheck the actual wire commands before upgrading or using this path with a real replica set.
+### Translation mode limits and workarounds
 
-### Requests supported in forwarding mode
+- **Unsupported legacy requests.** `parse` translates common `OP_QUERY` collection queries (including legacy PyMongo raw and exhaust queries), `OP_GET_MORE` cursor batches and unacknowledged `OP_INSERT`, `OP_UPDATE` and `OP_DELETE` writes. If a legacy query option fails, use a standard command such as `find` or upgrade the driver.
+- **Legacy password authentication.** A `getnonce` response does not authenticate the client. Use a SCRAM-capable driver and configure [application login](#application-login).
+- **Checking earlier writes with `getLastError`.** Only the immediately preceding legacy write on the same connection is available, with default acknowledgement. For individual results or a custom `writeConcern`, use acknowledged write commands.
+- **Oversized batches.** The handshake advertises at most 16 MiB + 16 KiB per message and 1,000 operations per batch. Smaller upstream limits still apply. Let the driver split larger batches according to these limits. Custom clients should allow space for command fields and array keys.
 
-The adapter sends accepted queries, inserts, updates, deletes and transaction commands to the forward target in their original format. For example, a legacy `OP_QUERY` collection query reaches the old database as `OP_QUERY`. Use `parse` if the target no longer accepts that query format.
+Custom clients can send commands to `<db>.$cmd` using `OP_QUERY` or use `OP_MSG` with a single body. Document sequences are supported only for `insert`, `update`, `delete` and `bulkWrite`.
 
-The adapter still handles discovery, identifies commands and checks transaction fields. For a replica set it discovers the primary and advertises the adapter address to clients. When switching to an authenticated forward writer, clients without a native login on that writer must reconnect. The adapter does not resend a write that may have reached the server before a disconnect.
+### Forwarding mode limits and workarounds
+
+- **No protocol translation.** The adapter handles the handshake and checks commands and transaction fields. Accepted requests such as legacy `OP_QUERY` collection queries reach the target unchanged. If the target has dropped support for that query, set `mode: parse` on that target.
+- **No native database TLS, SRV lookup or shared connection pool.** Use `parse` for these features. If the database requires TLS, enable `tls=true` in the parsed target's URI. Only one target can use `forward`. Use `parse` for the others.
+- **Logins cannot move between connections.** Omit credentials from the forward target's URI and configuration fields. Each client authenticates with MongoDB over its dedicated connection. On a switch to an authenticated forward writer, clients without a login on that writer must reconnect. If a connection closes before a write acknowledgement arrives, check the result before retrying.
 
 ## Run
 
@@ -201,7 +211,7 @@ For a single parsed target you can also use `./mongo-adapter -uri='mongodb://127
 
 ### Legacy drivers and TLS
 
-In `parse` mode the adapter advertises its own address during discovery. For example, it converts a supported [legacy collection query](protocol/legacy.go) into a `find` command. A separate [Go driver pool](network/credentials.go) executes it. The adapter encodes the reply for the original client and sets `responseTo` to the request ID. Check the [supported commands](#requests-supported-in-translation-mode) and the wire versions your driver accepts.
+In `parse` mode the adapter advertises its own address during discovery. For example, it converts a supported [legacy collection query](protocol/legacy.go) into a `find` command. A separate [Go driver pool](network/credentials.go) executes it. The adapter encodes the reply for the original client and sets `responseTo` to the request ID. Check the [translation limits](#translation-mode-limits-and-workarounds) and the wire versions your driver accepts.
 
 This example assumes a SCRAM-capable application and a database certificate signed by a trusted CA. Create the [admin token file](#configuration-reload) before startup, then [enroll the application account](#application-login) and grant it the necessary permissions on the target.
 
@@ -355,6 +365,8 @@ Both `parse` and `forward` support explicit multi-document transactions with a c
 
 MongoDB binds a [transaction to its session](https://www.mongodb.com/docs/manual/core/transactions/#transactions-and-sessions). Replica set transactions require [feature compatibility version 4.0 or later](https://www.mongodb.com/docs/manual/core/transactions-production-consideration/#feature-compatibility). A 3.6 source cannot run multi-document transactions. Setting `retryWrites=false` does not enable transaction support.
 
+Translation normally supplies its own upstream sessions. On parsed routes, retryable writes and explicit transactions preserve the application's session UUID and transaction number using the pinned v1 driver's version-specific `XSession` interface. The driver does not guarantee [`RunCommand` behavior for transaction fields](https://pkg.go.dev/go.mongodb.org/mongo-driver@v1.17.4/mongo#Database.RunCommand). Recheck the actual wire commands before upgrading or using this path with a real replica set.
+
 ### Transactions during a writer change
 
 The adapter identifies [transaction commands](https://specifications.readthedocs.io/en/latest/transactions/transactions/#constructing-commands-within-a-transaction) by `autocommit:false`, a standard session UUID and an int64 `txnNumber`. It keeps the last transaction number and switch generation for up to 65,536 recently used account and session UUID pairs in memory across client sockets. Send all commands for a session to one adapter. Unknown, evicted and pre-restart continuations fail closed. Transaction reads, `getMore`, cursor cleanup and writes all use the writer. Transaction commands do not trigger the retryable-write scan.
@@ -490,12 +502,22 @@ The following cases also passed in the default Go suite using simulated failures
 
 ### Performance tests
 
-These measurements used revision `7d84af1` on macOS amd64 with Go 1.27.4. They measure single-target translation and command inspection. Production cluster throughput depends on the workload and deployment.
+These tests ran against a simulated database on macOS amd64 with Go 1.27.4. Network distance, TLS, request size and concurrency affect actual latency.
+
+**How much latency does the adapter add?** At revision `5a6adc1`, the [single-target translation test](network/translation_latency_test.go) measured `count` and an `insert` of seven small documents. Each pair included a direct request and a proxied request, alternating which went first. The test subtracted the direct round-trip time from the proxied time for each pair. The table shows the median of the three runs' medians.
+
+| Requests per run | Added latency through the adapter |
+| --- | --- |
+| 400 pairs back-to-back | 56 µs for count, 57 µs for insert |
+| 40 pairs spaced 100 ms apart | 221 µs for count, 234 µs for insert |
+
+**Concurrent queries and command inspection** (revision `7d84af1`)
 
 - **Eight clients querying at once.** The [loopback test](network/translation_latency_test.go) simulated 20 ms of database work per query. After one warm-up burst, peak concurrency reached eight and the median time to receive all eight replies across five bursts was **22.69 ms**.
 - **Identifying retryable writes.** The [in-memory benchmark](protocol/routing_test.go) used messages with one and 1,000 documents. Across three runs, the median costs were **99.46 and 100.1 ns per operation**, respectively, with zero heap allocations. This measures only command inspection and excludes network and database work.
 
 ```sh
+go test -tags=e2e -count=3 -v -run '^TestTranslationLatency$' ./network
 go test -tags=e2e -count=1 -v -run '^TestTranslationBurst$' ./network
 go test -run '^$' -bench '^BenchmarkLiveCommandInspection$' -benchmem -benchtime=200ms -count=3 ./protocol
 ```

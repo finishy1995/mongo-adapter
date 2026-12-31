@@ -140,6 +140,8 @@ mongo-adapter 可以同时连接多个 MongoDB 集群，每个集群都是一个
 
 **为什么要用 adapter？** 多个应用各自升级驱动，往往要分别改代码、联调和发布。把协议转换、数据库侧 TLS 和路由放在 adapter 里，各应用就能复用这些能力。在适用的场景里，这能降低改造复杂度、节省开发人天。评估收益时，也要计入多一跳的延迟、代理运维和回归测试成本。
 
+**引入额外的中间件会有性能损耗吗？** 会。如果数据库处理一次请求需要几十毫秒，adapter 增加的耗时通常只占很小一部分。查询本身很快或 adapter 跨机部署时，建议参考[性能测试](#性能测试)，对比直连和经过 adapter 的耗时。
+
 **应用的连接串怎么改？** 例如，把 `mongodb://db.example.com:27017/shop` 改成 `mongodb://adapter.example.com:37017/shop`，数据库名仍是 `shop`。如果原地址已经指向 adapter，登录方式和连接参数也兼容，连应用配置都可以保持不变。
 
 **[解析和转发模式](#兼容范围)怎么选？** 常规部署选 `parse`。如果担心命令转换影响原有业务，可以先在兼容的旧库前使用 `forward`，通过专用 TCP 连接转发原始业务报文，单独观察接入代理的影响。跨机转发需要额外的加密隧道。两种模式都可以[在线切换到解析目标](#在线切换写库)。
@@ -156,7 +158,7 @@ mongo-adapter 可以同时连接多个 MongoDB 集群，每个集群都是一个
 
 | 功能 | 解析模式 `parse` | 转发模式 `forward` |
 | --- | --- | --- |
-| 读写请求 | [转换旧请求](#解析模式支持的请求)，按原协议返回结果。 | [原样转发](#转发模式支持的请求)，目标库须能识别原命令。 |
+| 读写请求 | [转换旧请求](#解析模式的限制与处理办法)，按原协议返回结果。 | [原样转发](#转发模式的限制与处理办法)，目标库须能识别原命令。 |
 | 连接管理 | 每个目标可独立配置 Go 驱动连接池。 | 每条应用连接使用专用的 TCP 连接。 |
 | 数据库侧 TLS | 可按目标启用。 | 无内置 TLS，跨机需加密隧道。 |
 | [应用登录](#应用登录) | adapter 可验证 SCRAM，使用应用账号或指定账号连接目标库。 | 由 MongoDB 认证。开启应用登录后还会核对登记账号。 |
@@ -168,23 +170,31 @@ mongo-adapter 可以同时连接多个 MongoDB 集群，每个集群都是一个
 - **可重试写和[事务](#事务支持)**　上游副本集支持时，保留应用的会话标识和事务编号。事务始终走写库。切换前需[关闭自动写重试](#安全扫描)，并结束已有事务。
 - **[兼容性提示](#安全扫描)和[监控](#http-监控)**　两种模式都可以用 `GET /compatibility` 查找已知的版本差异，用 `GET /status` 查看各目标状态，再通过 [`POST /reload`](#配置重载) 调整配置。
 
-两种模式的应用入口都没有内置 TLS，也都不支持压缩报文、带校验和的 `OP_MSG` 或分片事务。请在客户端关闭压缩。连接保护方式见[老驱动与 TLS](#老驱动与-tls)，已验证的驱动、数据库版本和场景见[测试](#测试)。
+已验证的驱动、数据库版本和场景见[测试](#测试)。
 
-### 解析模式支持的请求
+### 两种模式都不支持什么
 
-- **查询和翻页。** 将旧式集合查询 `OP_QUERY` 转换为 `find`，将 `OP_GET_MORE` 转换为 `getMore`。支持旧版 PyMongo 的 raw 和 exhaust 查询。
-- **旧式写入。** 转换无回执的 `OP_INSERT`、`OP_UPDATE` 和 `OP_DELETE`。`getLastError` 只处理同一连接上紧邻的上一条旧式写入，且仅支持默认确认方式。
-- **命令和批量写入。** 接受发往 `<db>.$cmd` 的 `OP_QUERY` 和含一个正文的 `OP_MSG`，支持 `insert`、`update`、`delete` 和 `bulkWrite` 的写入文档序列。
+- **应用直连 adapter 时使用 TLS。** 应用入口没有内置 TLS。同机部署可让 adapter 只监听 `127.0.0.1`。跨机部署时，用加密隧道保护这段连接。若应用要求 TLS，可在 adapter 前部署 TLS 终止代理。详见[老驱动与 TLS](#老驱动与-tls)。
+- **应用发送压缩报文。** 在客户端关闭网络压缩。例如，使用 [PyMongo](https://www.mongodb.com/docs/languages/python/pymongo-driver/current/connect/connection-options/network-compression/) 时，去掉连接串里的 `compressors=zlib` 等设置，也不要向 `MongoClient` 传入 `compressors`。修改后重新建立连接。
+- **带校验和的 `OP_MSG`。** 若客户端提供报文校验和开关，可在连接 adapter 时关闭。自研客户端应同时清除 [`checksumPresent` 标志](https://www.mongodb.com/docs/manual/reference/mongodb-wire-protocol/)并省略末尾的校验和。若客户端必须发送校验和，请直连数据库。
+- **分片集群事务。** 需要这类事务时，让应用绕过 adapter，通过分片集群的 [`mongos`](https://www.mongodb.com/docs/manual/core/sharded-cluster-query-router/) 执行整个事务。副本集事务见[事务支持](#事务支持)。
 
-上游驱动把写入序列嵌入单个 BSON 命令。为命令元数据和数组键预留空间，握手时公布的上限为每条消息 16 MiB + 16 KiB、每批 1,000 次操作。驱动可以拆分更大的写入。上游限制更小时仍以其为准。其他旧式操作码不能一概转换。旧式 `getnonce` 响应不提供认证。
+**直连的应用不会随 adapter 切换写库。** 迁移时，请把这些应用也纳入[写库切换流程](#在线切换写库)。
 
-解析模式通常自行创建上游会话。对于可重试写和显式事务，它通过锁定版本的 v1 驱动特有的 `XSession` 接口保留应用的会话 UUID 和事务编号。驱动不保证 [`RunCommand` 对事务字段的处理行为](https://pkg.go.dev/go.mongodb.org/mongo-driver@v1.17.4/mongo#Database.RunCommand)。升级驱动或接入真实副本集前，请重新核对实际发送的协议命令。
+### 解析模式的限制与处理办法
 
-### 转发模式支持的请求
+- **不能转换所有旧式请求。** `parse` 能转换常见的 `OP_QUERY` 查询（包括旧版 PyMongo 的 raw 和 exhaust 查询）、`OP_GET_MORE` 翻页和无回执的 `OP_INSERT`、`OP_UPDATE`、`OP_DELETE`。遇到不支持的旧查询选项，可改用 `find` 等标准命令，或升级驱动。
+- **不支持旧式密码认证。** 收到 `getnonce` 响应不代表登录成功。请使用支持 SCRAM 的驱动，并按[应用登录](#应用登录)配置账号。
+- **不能用 `getLastError` 追查多笔写入。** 它只支持同一连接上紧邻的上一笔旧式写入和默认确认方式。需要逐笔确认或指定 `writeConcern` 时，改用有回执的写入命令。
+- **不能原样发送超大批次。** 解析模式在握手时公布的上限为每条消息 16 MiB + 16 KiB、每批 1,000 次操作。上游限制更小时以其为准。让驱动按握手结果拆批，自研客户端还要为命令字段和数组键预留空间。
 
-查询、插入、更新、删除和事务命令通过检查后，adapter 会把原始报文发给转发目标。例如，客户端发来旧式 `OP_QUERY` 查询，旧库收到的仍是 `OP_QUERY`。如果目标库已不支持这种查询，请改用 `parse`。
+自研客户端可将命令发往 `<db>.$cmd`（`OP_QUERY`），或使用只含一个正文的 `OP_MSG`。文档序列仅支持 `insert`、`update`、`delete` 和 `bulkWrite`。
 
-adapter 仍会处理握手、识别命令并检查事务字段。使用副本集时，adapter 会发现主节点并向应用公布自己的地址。切换到需要认证的转发写库时，没有在该库完成原生登录的客户端需要重连。连接中断后，adapter 不会自动重发可能已执行的写入。
+### 转发模式的限制与处理办法
+
+- **不能把旧请求改成新命令。** adapter 仍会处理握手、检查命令和事务字段。通过检查的业务报文会原样转发，例如旧式集合查询 `OP_QUERY`。如果目标库已不支持该查询，请将目标改为 `mode: parse`。
+- **不支持数据库侧 TLS、SRV 地址或共享连接池。** 需要这些能力时改用 `parse`。数据库要求 TLS 时，在解析目标的 URI 中启用 `tls=true`。同一份配置最多有一个 `forward` 目标，其他目标使用 `parse`。
+- **不能把登录状态转到另一条连接。** 转发目标的 URI 和配置字段不能带账号密码。应用在专用连接上向 MongoDB 认证。切换到需要认证的转发写库时，尚未在该库登录的客户端需重连。若断开时有写入未收到回执，请先核对写入结果再决定是否重试。
 
 ## 运行
 
@@ -201,7 +211,7 @@ go build -o mongo-adapter .
 
 ### 老驱动与 TLS
 
-在 `parse` 模式下，adapter 在握手时向客户端公布自己的地址。以一次普通的集合查询为例，adapter 将受支持的[旧式查询](protocol/legacy.go)转换成 `find` 命令，交给独立的 [Go 驱动连接池](network/credentials.go)执行，再按原客户端协议编码回包，用 `responseTo` 对应原请求 ID。接入前请确认[命令支持范围](#解析模式支持的请求)和驱动能接受的协议版本。
+在 `parse` 模式下，adapter 在握手时向客户端公布自己的地址。以一次普通的集合查询为例，adapter 将受支持的[旧式查询](protocol/legacy.go)转换成 `find` 命令，交给独立的 [Go 驱动连接池](network/credentials.go)执行，再按原客户端协议编码回包，用 `responseTo` 对应原请求 ID。接入前请确认[解析模式的限制](#解析模式的限制与处理办法)和驱动能接受的协议版本。
 
 下例假设应用支持 SCRAM，数据库证书由受信任的 CA 签发。启动前创建[管理令牌文件](#配置重载)，启动后[登记应用账号](#应用登录)，并在目标库授予所需权限。
 
@@ -355,6 +365,8 @@ targets:
 
 MongoDB 将[事务绑定到会话](https://www.mongodb.com/docs/manual/core/transactions/#transactions-and-sessions)。副本集事务要求[功能兼容版本至少为 4.0](https://www.mongodb.com/docs/manual/core/transactions-production-consideration/#feature-compatibility)。3.6 源库无法执行多文档事务，设置 `retryWrites=false` 也不会开启事务支持。
 
+解析模式通常自行创建上游会话。对于可重试写和显式事务，它通过锁定版本的 v1 驱动特有的 `XSession` 接口保留应用的会话 UUID 和事务编号。驱动不保证 [`RunCommand` 对事务字段的处理行为](https://pkg.go.dev/go.mongodb.org/mongo-driver@v1.17.4/mongo#Database.RunCommand)。升级驱动或接入真实副本集前，请重新核对实际发送的协议命令。
+
 ### 切换写库时的事务
 
 adapter 通过 `autocommit:false`、标准会话 UUID 和 int64 类型的 `txnNumber` 识别[事务命令](https://specifications.readthedocs.io/en/latest/transactions/transactions/#constructing-commands-within-a-transaction)。它在内存中跨连接记录最近最多 65,536 个账号与会话 UUID 组合的最后事务编号和切换代次。同一会话的命令都应发往同一实例。无法识别的事务、已淘汰的事务和重启前的事务都不能继续。事务读、`getMore`、游标清理和写入全部走写库。事务命令不会触发可重试写扫描。
@@ -490,12 +502,22 @@ go test -race -cover ./...
 
 ### 性能测试
 
-以下结果来自 macOS amd64、Go 1.27.4，代码版本为 `7d84af1`。它们分别测量单目标解析和命令检查的开销，不能用来估算生产集群的吞吐量。
+以下测试在 macOS amd64、Go 1.27.4 上运行，使用模拟数据库。实际延迟还取决于网络距离、TLS、请求大小和并发量。
+
+**经过 adapter 比直连多花多少时间？** 在版本 `5a6adc1` 上，[单目标解析测试](network/translation_latency_test.go)分别测量了 `count` 计数和每次插入 7 个小文档的 `insert`。每对请求交替安排直连和经过 adapter 的先后顺序，计算往返耗时之差。每轮先取中位数，下表列出 3 轮结果的中间值。
+
+| 每轮请求 | 经过 adapter 增加的耗时 |
+| --- | --- |
+| 连续发送 400 对 | 计数 56 微秒，插入 57 微秒 |
+| 每隔 100 毫秒发送一对，共 40 对 | 计数 221 微秒，插入 234 微秒 |
+
+**并发查询与命令检查**（版本 `7d84af1`）
 
 - **8 个客户端同时查询。** [本机回环测试](network/translation_latency_test.go)让模拟数据库每条查询耗时 20 毫秒。预热后测量 5 批，峰值并发为 8，收齐一批 8 个响应的中位时间为 **22.69 毫秒**。
 - **识别可重试写。** [内存基准测试](protocol/routing_test.go)分别使用含 1 个和 1,000 个文档的写入报文。3 轮测量的中位数分别为 **99.46 和 100.1 纳秒/次**，均为零次堆分配。这里只检查命令字段，不包含网络传输和数据库写入。
 
 ```sh
+go test -tags=e2e -count=3 -v -run '^TestTranslationLatency$' ./network
 go test -tags=e2e -count=1 -v -run '^TestTranslationBurst$' ./network
 go test -run '^$' -bench '^BenchmarkLiveCommandInspection$' -benchmem -benchtime=200ms -count=3 ./protocol
 ```
