@@ -42,11 +42,12 @@ The diagram shows the adapter on the same machine as the application. You can al
 
 **Every MongoDB version upgrade requires compatibility checks, with or without the adapter.** Confirm that the driver and migration tool support both versions. Run the same requests against matching data and compare query results, write behavior and error handling.
 
+- **Without the adapter**, you typically compare MongoDB release notes against request logs and application code to find affected operations. To try a small share of real queries on the new database before switching writes, you need to manage both steps in the application or your existing routing layer.
+- **With the adapter**, use [`GET /compatibility`](#safety-scan) to identify databases, collections and commands that a version change might affect, then review the corresponding application code. Once the new database catches up, try a small share of real queries there. If the results look right, [switch writes online](#live-writer-change). Applications keep the same address throughout the trial and cutover.
+
 **Migrate in stages with the adapter and rehearse rollback for each step**
 
 mongo-adapter can connect to several MongoDB deployments, called targets. **Only one target receives application writes at a time. Any other target can serve a share of reads.** During a migration, use an external tool such as [MongoShake](https://github.com/alibaba/MongoShake) to synchronize the data. Keep reads and writes on the old database as you move applications to the adapter in batches.
-
-Use [`GET /compatibility`](#safety-scan) to identify databases, collections and commands that a version change might affect, then review the corresponding application code. Once the new database catches up, try a small share of real queries there before [switching writes online](#live-writer-change). Applications keep the same address throughout the trial and cutover.
 
 If initial replication stalls, the old database keeps serving traffic. If a batch of applications has trouble connecting through the adapter, restore their direct connections. If trial reads fail, route all new queries back to the old database. **Once the new database accepts writes, use reverse replication to bring the old one up to date and verify its data before switching back.**
 
@@ -129,7 +130,9 @@ Direct connections do not follow writer changes made through `POST /reload`. If 
 
 Once external replication catches up, use mongo-adapter to [split reads by percentage](#read-splitting). Start with a small share of real queries and check latency and error rates before increasing it. Writes and transactions stay on the writer.
 
-![Eligible queries are split across the writer, a read target and a standby. Writes and transactions stay on the writer.](architecture/use-cases/read-routing.svg)
+**Choose a read target in the connection string (planned).** Applications connected to the same adapter instance currently share the same read percentages. We plan to let each application select a read target in its MongoDB connection string (URI). For example, a reporting app could query an analytics database, while an app running on Alibaba Cloud could use a read target in the same cloud.
+
+![Reads currently follow configured percentages. Planned URI selection would route reports to an analytics database and Alibaba Cloud applications to a reader in that cloud. Cross-target comparison is also planned.](architecture/use-cases/read-routing.svg)
 
 Each query goes to one database. During a drill, also restore a backup in an isolated environment, check the recovery point and test reads and writes with the application's permissions. Separately compare both databases at the same point in time.
 
@@ -397,6 +400,7 @@ The wait holds one current request per socket and uses the normal bounded socket
 
 ### TODO
 
+- [ ] Let applications select a read target in the MongoDB connection string for analytics or cloud-specific queries.
 - [ ] Compare results of the same read across targets, accounting for replication lag.
 - [ ] Verify per-user role enforcement against isolated authenticated replica sets.
 - [ ] Coordinate writer changes across multiple adapter instances. All instances must hold new writes and drain in-flight writes before checking the final CDC watermark. Release held writes only after a shared decision on the writer and routing generation. Prevent disconnected or restarting instances with stale configuration from writing to the previous target. Test delayed, failed and restarted instances to verify that the two targets never accept application writes concurrently.
