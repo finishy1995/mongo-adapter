@@ -57,6 +57,8 @@ Figure 02B shows the default 100 ms [switch window](#what-happens-to-a-write-dur
 
 Use [MongoShake](https://github.com/alibaba/MongoShake) or another tool that supports change data capture (CDC) to copy existing data and continuously replicate inserts, updates and deletes. Check data, indexes and progress separately for each target. Keep all application reads and writes on the old database.
 
+**The reporting database in the diagram is optional.** You can skip a separate deployment if your replication tool has a built-in reporting database or works without one. Configuring and maintaining it is outside the scope of mongo-adapter.
+
 **Step 2. Move applications to the adapter in batches**
 
 ![Application A reaches the old database through the adapter while application B still connects directly.](architecture/use-cases/migration-2-connect.svg)

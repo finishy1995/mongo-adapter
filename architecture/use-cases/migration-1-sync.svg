@@ -26,8 +26,8 @@
   <text x="997" y="181" text-anchor="middle" fill="#42596b" font-size="19">New database</text>
   <rect x="840" y="243" width="246" height="102" rx="13" stroke-width="2" fill="#f3f6f9" stroke="#bdcbd6"/>
   <use href="#database" x="884" y="294" color="#405e73"/>
-  <text x="997" y="289" text-anchor="middle" fill="#405e73" font-size="24" font-weight="bold">分析库</text>
-  <text x="997" y="319" text-anchor="middle" fill="#42596b" font-size="19">Reporting copy</text>
+  <text x="997" y="289" text-anchor="middle" fill="#405e73" font-size="22" font-weight="bold">分析库（可选）</text>
+  <text x="997" y="319" text-anchor="middle" fill="#42596b" font-size="17">Reporting (optional)</text>
   <path d="M281 225H421" stroke="#71449f" stroke-width="3.5" fill="none" stroke-dasharray="9 6" marker-end="url(#purple)"/>
   <text x="352" y="212" text-anchor="middle" fill="#71449f" font-size="20" font-weight="bold">全量 + 增量</text>
   <text x="352" y="255" text-anchor="middle" fill="#71449f" font-size="18">Copy + CDC</text>

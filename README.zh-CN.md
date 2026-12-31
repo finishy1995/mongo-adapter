@@ -57,6 +57,8 @@ mongo-adapter 可以同时连接多个 MongoDB 集群，每个集群都是一个
 
 先用 [MongoShake](https://github.com/alibaba/MongoShake) 等支持变更数据捕获（CDC）的工具把旧库已有的数据复制到新库，再持续同步新增、修改和删除的数据。如果有多个目标，分别核对数据、索引和同步进度。此时所有业务读写都留在旧库。
 
+**图中的分析库是可选的。** 如果同步工具不需要分析库，或已内置分析库，就无需单独部署。分析库的配置和维护不在 mongo-adapter 的职责范围内。
+
 **第二步　让应用分批接入 adapter**
 
 ![应用 A 已通过 adapter 访问旧库，应用 B 暂时直连旧库。](architecture/use-cases/migration-2-connect.svg)
