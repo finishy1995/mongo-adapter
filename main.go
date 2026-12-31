@@ -47,7 +47,7 @@ func parseConfig(args []string, stderr io.Writer) (config, error) {
 	split := flags.String("read-split", "100:0", "legacy read percentages, e.g. 30:70")
 	flags.StringVar(&cfg.writer, "write-target", "", "writer name (default highest priority)")
 	flags.StringVar(&cfg.tokenFile, "reload-token-file", "", "bearer token file to enable POST /reload on a trusted listener")
-	flags.DurationVar(&cfg.switchDelay, "switch-delay", 100*time.Millisecond, "minimum write pause after draining the previous writer")
+	flags.DurationVar(&cfg.switchDelay, "switch-delay", 100*time.Millisecond, "write pause including drain, force switches at the deadline even with outstanding writes")
 	flags.DurationVar(&cfg.readTimeout, "read-timeout", 10*time.Second, "timeout for driver-routed reads")
 	flags.DurationVar(&cfg.relayIdleWake, "relay-idle-wake", 0, "local idle event loop wake interval (0 disables)")
 	flags.StringVar(&cfg.pluginNames, "plugins", "", "comma-separated metrics: status,tps")

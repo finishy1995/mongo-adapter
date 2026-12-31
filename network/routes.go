@@ -48,12 +48,19 @@ func (d *routedSocket) close() {
 		d.endRetryScan()
 		d.endRetryScan = nil
 	}
+	d.retireUpstream()
+}
+
+func (d *routedSocket) retireUpstream() {
 	if d.stop != nil {
 		d.stop()
+		d.stop = nil
 	}
 	if d.conn != nil {
 		_ = d.conn.Close()
+		d.conn = nil
 	}
+	d.stream, d.streamName = nil, ""
 }
 
 func (r *Routes) open(server *protocol.Server, session *protocol.Session) (func(context.Context, []byte) protocol.Response, func()) {
@@ -125,7 +132,7 @@ func (r *Routes) execute(ctx context.Context, server *protocol.Server, session *
 		var ok bool
 		command, ok = protocol.InspectLiveCommand(frame)
 		if !ok {
-			return server.CommandFailure(frame, name, 20, "live routing requires trusted clients, uncompressed commands and no transactions")
+			return server.CommandFailure(frame, name, 20, "unsupported live command, authentication or invalid transaction metadata")
 		}
 		if command.Retryable && socket.endRetryScan == nil {
 			socket.endRetryScan = r.Plan.ObserveSafety(routing.RetryableWrites)
@@ -133,6 +140,9 @@ func (r *Routes) execute(ctx context.Context, server *protocol.Server, session *
 	}
 	if r.Observe != nil {
 		r.Observe(name, frame)
+	}
+	if command.Transaction {
+		return r.transaction(ctx, server, session, socket, frame, name, start, command)
 	}
 	if binary.LittleEndian.Uint32(frame[12:]) == uint32(protocol.OP_KILL_CURSORS) {
 		name = "killCursors"
@@ -176,7 +186,7 @@ func (r *Routes) execute(ctx context.Context, server *protocol.Server, session *
 	}
 	var resp protocol.Response
 	if b := &r.Backends[i]; command.Retryable && b.Address == "" {
-		resp = server.ExecuteRetryable(protocol.WithClient(ctx, b.Client), session, frame, name, command.Session)
+		resp = server.ExecuteWithSession(protocol.WithClient(ctx, b.Client), session, frame, name, command.Session)
 		if name == "bulkWrite" {
 			r.native.remember(resp.PrimaryReply(), i)
 		}
@@ -185,6 +195,71 @@ func (r *Routes) execute(ctx context.Context, server *protocol.Server, session *
 	}
 	r.Plan.Done(resp.PrimaryReply() != nil || name == "killCursors")
 	return resp
+}
+
+// Transactions bypass every read, cursor and retry path. Even a find or
+// getMore is a writer command. A client may change sockets between statements.
+func (r *Routes) transaction(ctx context.Context, server *protocol.Server, session *protocol.Session, socket *routedSocket, frame []byte, name string, start time.Time, cmd protocol.LiveCommand) protocol.Response {
+	i, epoch, err := r.Plan.AdmitTransaction(ctx, cmd.Txn, cmd.First)
+	if err == routing.ErrTransaction {
+		return server.CommandFailure(frame, name, 251, err.Error())
+	}
+	if err != nil {
+		return protocol.Response{}
+	}
+	call, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(epoch, cancel)
+	session.SetContext(nil)
+	var resp protocol.Response
+	b := &r.Backends[i]
+	if epoch.Err() == nil {
+		if b.Address != "" {
+			resp = r.send(call, server, session, socket, i, frame, name, start)
+		} else {
+			resp = server.ExecuteWithSession(protocol.WithClient(call, b.Client), session, frame, name, cmd.Session)
+		}
+	}
+	stop()
+	cancel()
+	// Only commit can make a transaction durable. Never treat a locally
+	// generated interruption as a server acknowledgement of that write.
+	reply := resp.PrimaryReply()
+	commit := name == "commitTransaction"
+	confirmed := !commit || confirmedCommit(reply)
+	if r.Plan.FinishTransaction(epoch, confirmed) {
+		return resp
+	}
+	if b.Address != "" {
+		// Cancellation can leave an unread response on the raw socket.
+		socket.retireUpstream()
+	}
+	if commit {
+		message := "commit interrupted by writer switch, verify the result on the old writer before retrying"
+		if confirmed && protocol.AcceptedReply(reply) {
+			message = "old writer accepted commit during writer switch, do not repeat the transaction"
+		}
+		return server.CommandFailure(frame, name, 11601, message)
+	}
+	return server.CommandFailure(frame, name, 251, "transaction interrupted by writer switch")
+}
+
+func confirmedCommit(reply []byte) bool {
+	doc := protocol.ReplyDocument(reply, false)
+	if doc.Lookup("ok").Type == 0 || doc.Lookup("writeConcernError").Type != 0 {
+		return false
+	}
+	if labels, ok := doc.Lookup("errorLabels").ArrayOK(); ok {
+		values, err := labels.Values()
+		if err != nil {
+			return false
+		}
+		for _, label := range values {
+			if v, _ := label.StringValueOK(); v == "UnknownTransactionCommitResult" {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func (r *Routes) send(ctx context.Context, server *protocol.Server, session *protocol.Session, socket *routedSocket, i int, frame []byte, name string, start time.Time) (resp protocol.Response) {

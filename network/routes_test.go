@@ -155,7 +155,6 @@ func TestLiveCutover(t *testing.T) {
 			if oldWrites.Load() != 2 || b.calls.Load() != 0 || other.calls.Load() != 0 {
 				t.Fatal("paused write sent, duplicate target, or same-socket read overtook it")
 			}
-			began := time.Now()
 			close(release)
 			splitReply(t, first, 1)
 			splitReply(t, second, 2)
@@ -164,8 +163,8 @@ func TestLiveCutover(t *testing.T) {
 			case <-time.After(3 * time.Second):
 				t.Fatal("did not finish draining")
 			}
-			if time.Since(began) < next.Delay || p.Status().Waiting != 1 || newWrites.Load() != 0 {
-				t.Fatal("did not hold after the last old reply")
+			if p.Status().Waiting != 1 || newWrites.Load() != 0 {
+				t.Fatal("did not hold for CDC check")
 			}
 			close(finish)
 			if err := <-done; err != nil {
@@ -189,6 +188,64 @@ func TestLiveCutover(t *testing.T) {
 				t.Fatal("third writer", d)
 			}
 		})
+	}
+}
+
+func TestLateWriteAfterDrainDeadline(t *testing.T) {
+	for _, forced := range []bool{false, true} {
+		entered, release := make(chan struct{}), make(chan struct{})
+		a := newReadNode(t, 7, 11, func(_ string, d bson.Raw) bson.M {
+			if id, _ := d.Lookup("documents", "0", "_id").AsInt64OK(); id == 1 {
+				close(entered)
+				select {
+				case <-release:
+				case <-t.Context().Done():
+				}
+			}
+			return nil
+		})
+		b := newReadNode(t, 25, 22, nil)
+		relay, p, s := liveAdapter(t, "forward", a, b)
+		first, held := splitSocket(t, relay), splitSocket(t, relay)
+		write := func(id uint32) []byte {
+			return splitQuery(t, id, "insert", bson.E{Key: "documents", Value: bson.A{bson.M{"_id": int(id)}}})
+		}
+		if _, err := first.Write(write(1)); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-entered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("missing old write")
+		}
+		next := changeWriter(s, 1)
+		next.Delay = 150 * time.Millisecond
+		done := make(chan error, 1)
+		reload, want, wantErr := p.Reload, int32(11), error(routing.ErrDrainTimeout)
+		if forced {
+			reload, want, wantErr = p.ForceReload, 22, nil
+		}
+		go func() { done <- reload(t.Context(), next, nil) }()
+		routeWait(t, p, func(st routing.Status) bool { return st.SwitchingTo == "b" })
+		if _, err := held.Write(write(2)); err != nil {
+			t.Fatal(err)
+		}
+		routeWait(t, p, func(st routing.Status) bool { return st.Waiting == 1 })
+		select {
+		case err := <-done:
+			if err != wantErr {
+				t.Fatal(err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("reload blocked on old write")
+		}
+		if d := splitReply(t, held, 2); d.Lookup("n").Int32() != want || p.Status().InFlight != 1 {
+			t.Fatal(d, p.Status())
+		}
+		close(release)
+		if d := splitReply(t, first, 1); d.Lookup("n").Int32() != 11 || p.Status().InFlight != 0 || a.calls.Load()+b.calls.Load() != 2 {
+			t.Fatal("lost or replayed late write", d, p.Status())
+		}
 	}
 }
 

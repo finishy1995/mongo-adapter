@@ -132,7 +132,7 @@ func (a *statusAPI) reload(w http.ResponseWriter, r *http.Request) {
 	case "", "force=false":
 	case "force=true":
 		force = true
-		log.Warnf("Forced reload requested, bypassing the safety scan for this request")
+		log.Warnf("Forced reload requested, switching at the deadline even if old writes remain outstanding or unconfirmed")
 	default:
 		w.WriteHeader(http.StatusBadRequest)
 		_ = json.NewEncoder(w).Encode(map[string]string{"error": "expected only force=true or force=false"})
@@ -141,7 +141,7 @@ func (a *statusAPI) reload(w http.ResponseWriter, r *http.Request) {
 	if err := a.live.reload(r.Context(), force); err != nil {
 		code := http.StatusBadRequest
 		switch err {
-		case routing.ErrConflict, routing.ErrUnconfirmed:
+		case routing.ErrConflict:
 			code = http.StatusConflict
 		case routing.ErrUnavailable, routing.ErrCDC:
 			code = http.StatusServiceUnavailable

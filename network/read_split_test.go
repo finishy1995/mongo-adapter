@@ -24,10 +24,11 @@ import (
 // Exercise the real v2 pool on ephemeral loopback sockets. The two servers
 // deliberately return different answers to detect replay and wrong replies.
 type readNode struct {
-	addr   string
-	calls  atomic.Int32
-	answer func(name string, doc bson.Raw) bson.M
+	addr  string
+	calls atomic.Int32
 }
+
+type wireAnswer = func(string, bson.Raw) bson.M
 
 func newReadNode(t *testing.T, wire, n int, answer func(string, bson.Raw) bson.M) *readNode {
 	t.Helper()
@@ -36,8 +37,13 @@ func newReadNode(t *testing.T, wire, n int, answer func(string, bson.Raw) bson.M
 
 func newWireNode(t *testing.T, wire, n int, setName string, answer func(string, bson.Raw) bson.M) *readNode {
 	t.Helper()
+	return newSocketNode(t, wire, n, setName, func() wireAnswer { return answer })
+}
+
+func newSocketNode(t *testing.T, wire, n int, setName string, open func() wireAnswer) *readNode {
+	t.Helper()
 	ln := listenTest(t)
-	node := &readNode{addr: ln.Addr().String(), answer: answer}
+	node := &readNode{addr: ln.Addr().String()}
 	var workers sync.WaitGroup
 	workers.Go(func() {
 		for {
@@ -49,6 +55,7 @@ func newWireNode(t *testing.T, wire, n int, setName string, answer func(string, 
 				defer c.Close()
 				stop := context.AfterFunc(t.Context(), func() { _ = c.Close() })
 				defer stop()
+				answer := open()
 				for {
 					req, err := readWire(c)
 					if err != nil {
@@ -67,7 +74,7 @@ func newWireNode(t *testing.T, wire, n int, setName string, answer func(string, 
 					case name == "endSessions" || name == "ping":
 					default:
 						node.calls.Add(1)
-						if node.answer != nil {
+						if answer != nil {
 							// Real clients can encode write arrays in kind-1 OP_MSG sections.
 							// The forwarded wire is unchanged, unlike a translated command.
 							body := protocol.ReplyDocument(req, false)
@@ -76,7 +83,7 @@ func newWireNode(t *testing.T, wire, n int, setName string, answer func(string, 
 									body = cmd.BSON
 								}
 							}
-							if v := node.answer(name, body); v != nil {
+							if v := answer(name, body); v != nil {
 								doc = v
 							}
 						}

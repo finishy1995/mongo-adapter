@@ -11,12 +11,18 @@ import (
 
 // LiveCommand borrows its session bytes for the current exchange only.
 type LiveCommand struct {
-	Retryable bool
-	Session   bson.Raw
+	Retryable, Transaction, First bool
+	Session                       bson.Raw
+	Txn                           TransactionID
 }
 
-// InspectLiveCommand enforces the existing authentication and transaction
-// limits. A retryable write is ordinary traffic, including its first attempt.
+// TransactionID is independent of both the application socket and its buffer.
+type TransactionID struct {
+	Session [16]byte
+	Number  int64
+}
+
+// InspectLiveCommand distinguishes transactions from retryable writes.
 // Inspect only top-level fields. Never scan nested data or copy write batches
 // for the reload observer.
 func InspectLiveCommand(frame []byte) (LiveCommand, bool) {
@@ -66,24 +72,66 @@ func InspectLiveCommand(frame []byte) (LiveCommand, bool) {
 	if len(body) <= 5 {
 		return cmd, false
 	}
+	var hasSession, hasNumber, validNumber, terminal bool
 	for rest := body[4 : len(body)-1]; len(rest) > 0; {
 		elem, after, ok := bsoncore.ReadElement(rest)
 		if !ok {
 			return cmd, false
 		}
 		switch string(elem.KeyBytes()) {
-		case "autocommit", "startTransaction", "commitTransaction", "abortTransaction", "prepareTransaction",
-			"saslStart", "saslContinue", "authenticate", "speculativeAuthenticate":
+		case "prepareTransaction", "saslStart", "saslContinue", "authenticate", "speculativeAuthenticate":
 			return cmd, false
+		case "commitTransaction", "abortTransaction":
+			terminal = true
+		case "autocommit":
+			if v := elem.Value(); v.Type != bson.TypeBoolean || v.Data[0] != 0 || cmd.Transaction {
+				return cmd, false
+			}
+			cmd.Transaction = true
+		case "startTransaction":
+			if v := elem.Value(); v.Type != bson.TypeBoolean || v.Data[0] != 1 || cmd.First {
+				return cmd, false
+			}
+			cmd.First = true
 		case "txnNumber":
-			cmd.Retryable = true
+			if hasNumber {
+				return cmd, false
+			}
+			hasNumber = true
+			cmd.Txn.Number, validNumber = elem.Value().Int64OK()
 		case "lsid":
+			if hasSession {
+				return cmd, false
+			}
+			hasSession = true
 			doc, _ := elem.Value().DocumentOK()
 			cmd.Session = bson.Raw(doc)
 		}
 		rest = after
 	}
+	if !cmd.Transaction {
+		cmd.Retryable = hasNumber
+		return cmd, !cmd.First && !terminal
+	}
+	uuid, ok := sessionUUID(cmd.Session)
+	if !ok || !validNumber || cmd.Txn.Number < 0 || cmd.First && terminal ||
+		op != OP_MSG || binary.LittleEndian.Uint32(frame[HeaderSize:]) != 0 {
+		return cmd, false
+	}
+	cmd.Txn.Session = uuid
 	return cmd, true
+}
+
+// Never supply a caller's uid or other session fields to a service account.
+func sessionUUID(id bson.Raw) ([16]byte, bool) {
+	if len(id) != 30 || id.Validate() != nil {
+		return [16]byte{}, false
+	}
+	subtype, uuid, valid := id.Lookup("id").BinaryOK()
+	if !valid || subtype != 4 || len(uuid) != 16 {
+		return [16]byte{}, false
+	}
+	return [16]byte(uuid), true
 }
 
 type liveHelloKey struct{}
@@ -94,16 +142,13 @@ func (s *Server) LiveHello(ctx context.Context, session *Session, frame []byte) 
 	return s.Execute(context.WithValue(ctx, liveHelloKey{}, true), session, frame)
 }
 
-// ExecuteRetryable preserves the application's retry identity across parsed
+// ExecuteWithSession preserves the application's session identity across parsed
 // requests and pool checkouts. RunCommand adds lsid automatically and our
 // translator retains the original txnNumber. Supplying lsid in the command
 // as well would create duplicate BSON keys.
-func (s *Server) ExecuteRetryable(ctx context.Context, state *Session, frame []byte, name string, id bson.Raw) Response {
-	// Only accept a single standard UUID. Never pass a caller-supplied uid
-	// or other session fields to the target's service account.
-	subtype, uuid, valid := id.Lookup("id").BinaryOK()
-	if !valid || subtype != 4 || len(uuid) != 16 || len(id) != 30 || id.Validate() != nil {
-		return s.CommandFailure(frame, name, 9, "retryable write requires a session UUID")
+func (s *Server) ExecuteWithSession(ctx context.Context, state *Session, frame []byte, name string, id bson.Raw) Response {
+	if _, ok := sessionUUID(id); !ok {
+		return s.CommandFailure(frame, name, 9, "command requires a session UUID")
 	}
 	sess, err := clientFor(ctx).StartSession()
 	if err != nil {
@@ -115,7 +160,7 @@ func (s *Server) ExecuteRetryable(ctx context.Context, state *Session, frame []b
 	// before EndSession, including on cancellation and server errors.
 	x, ok := sess.(mongo.XSession)
 	if !ok || x.ClientSession().Server == nil {
-		return s.CommandFailure(frame, name, 20, "target driver cannot preserve the retry session")
+		return s.CommandFailure(frame, name, 20, "target driver cannot preserve the application session")
 	}
 	sc := x.ClientSession()
 	original := sc.SessionID

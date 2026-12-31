@@ -125,9 +125,9 @@ func TestRetryDuringPause(t *testing.T) {
 			if d := splitReply(t, queued, 1); d.Lookup("n").Int32() != 11 || a.calls.Load() != 2 || b.calls.Load() != 0 {
 				t.Fatal("waiting write lost", d)
 			}
-			// An explicit transaction still cannot span a live writer change.
+			// After rollback a new transaction can start on the old writer.
 			txn := splitQuery(t, 3, "find", bson.E{Key: "lsid", Value: lsid}, bson.E{Key: "txnNumber", Value: int64(19)}, bson.E{Key: "autocommit", Value: false}, bson.E{Key: "startTransaction", Value: true})
-			if d := askSplit(t, conn, txn); d.Lookup("code").Int32() != 20 || a.calls.Load() != 2 {
+			if d := askSplit(t, conn, txn); d.Lookup("n").Int32() != 11 || a.calls.Load() != 3 {
 				t.Fatal(d)
 			}
 			if d := askSplit(t, conn, splitQuery(t, 4, "count")); d.Lookup("n").Int32() != 11 {
@@ -144,8 +144,8 @@ func isRetryRisk(err error) bool {
 
 // This proves pass-through of transaction commands and session fields. The
 // in-memory node acknowledges them without implementing database isolation.
-func TestFixedForwardTransactionFrames(t *testing.T) {
-	for _, path := range []string{"single", "split"} {
+func TestTransactionFrames(t *testing.T) {
+	for _, path := range []string{"single", "split", "live-forward", "live-parse"} {
 		t.Run(path, func(t *testing.T) {
 			events := make(chan string, 10)
 			node := newWireNode(t, 7, 1, "old", func(name string, d bson.Raw) bson.M {
@@ -163,7 +163,11 @@ func TestFixedForwardTransactionFrames(t *testing.T) {
 				relay = startRoutedRelay(t, &Relay{Primary: node.addr})
 			} else {
 				reader := newReadNode(t, 25, 2, nil)
-				r, p, s := testAdapterRoutes(t, "forward", false, node, reader)
+				mode := "forward"
+				if path == "live-parse" {
+					mode = "parse"
+				}
+				r, p, s := testAdapterRoutes(t, mode, path != "split", node, reader)
 				relay = r
 				s.Routes[0].Effective, s.Routes[1].Effective = 0, 100
 				if err := p.Reload(t.Context(), s, nil); err != nil {

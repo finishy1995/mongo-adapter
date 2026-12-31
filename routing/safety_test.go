@@ -36,7 +36,6 @@ func TestSafetyScanCatchesShortConnections(t *testing.T) {
 	for _, phase := range []string{"first probe", "hook", "last probe"} {
 		t.Run(phase, func(t *testing.T) {
 			p, next := two(t)
-			next.Delay = 0
 			probes := 0
 			observe := func() {
 				closeSocket := p.ObserveSafety(RetryableWrites)
@@ -62,7 +61,7 @@ func TestSafetyScanCatchesShortConnections(t *testing.T) {
 	}
 }
 
-func TestForcedReloadStillDrainsAndChecksCDC(t *testing.T) {
+func TestForcedReloadHonorsCDCAndIgnoresUnconfirmed(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		p, next := two(t)
 		ctx, cancel := context.WithCancel(t.Context())
@@ -74,29 +73,29 @@ func TestForcedReloadStillDrainsAndChecksCDC(t *testing.T) {
 			t.Fatal(err)
 		}
 		done := make(chan error, 1)
+		if err := p.ForceReload(ctx, next, func(context.Context, string, string) error {
+			return errors.New("CDC behind")
+		}); err != ErrCDC || p.Writer() != 0 {
+			t.Fatal(err)
+		}
 		go func() {
-			done <- p.ForceReload(ctx, next, func(context.Context, string, string) error {
-				return errors.New("CDC behind")
-			})
+			done <- p.ForceReload(ctx, next, nil)
 		}()
 		synctest.Wait()
 		more := p.ObserveSafety(RetryableWrites)
 		defer more()
-		time.Sleep(time.Second)
+		synctest.Wait()
 		if st := p.Status(); st.SwitchingTo != "b" || st.InFlight != 1 || !st.SafetyScan.Blocked {
 			t.Fatal(st)
 		}
-		p.Done(true)
+		p.Done(false)
 		synctest.Wait()
 		time.Sleep(next.Delay - time.Millisecond)
 		if len(done) != 0 {
 			t.Fatal("force skipped delay")
 		}
 		time.Sleep(time.Millisecond)
-		if err := <-done; err != ErrCDC || p.Writer() != 0 {
-			t.Fatal(err)
-		}
-		if err := p.ForceReload(ctx, next, nil); err != nil || p.Writer() != 1 {
+		if err := <-done; err != nil || p.Writer() != 1 || p.Status().Unconfirmed != 1 {
 			t.Fatal(err)
 		}
 		if err := p.Reload(ctx, next, nil); err != safetyChecks[RetryableWrites] {

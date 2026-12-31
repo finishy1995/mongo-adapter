@@ -141,6 +141,43 @@ func TestCutoverCommandGuards(t *testing.T) {
 	}
 }
 
+func TestLiveTransactionMetadata(t *testing.T) {
+	uuid := bytes.Repeat([]byte{0xfe}, 16)
+	session := bson.M{"id": primitive.Binary{Subtype: 4, Data: uuid}}
+	start := bson.D{
+		{Key: "insert", Value: "orders"}, {Key: "startTransaction", Value: true},
+		{Key: "lsid", Value: session}, {Key: "autocommit", Value: false}, {Key: "txnNumber", Value: int64(15)},
+	}
+	seq := sequence("documents", document(t, bson.D{{Key: "autocommit", Value: false}}))
+	packet := frame(OP_MSG, append(msgBody(document(t, start)), seq...))
+	c, ok := InspectLiveCommand(packet)
+	clear(packet)
+	if !ok || c.Retryable || !c.First || !c.Transaction || c.Txn.Number != 15 || !bytes.Equal(c.Txn.Session[:], uuid) {
+		t.Fatal("transaction misclassified or borrowed the request buffer")
+	}
+	for _, d := range []bson.D{
+		{start[0], start[1], start[2], start[4]},
+		{start[0], start[1], start[3], start[4]},
+		{start[0], start[1], start[2], start[3]},
+		{start[0], start[2], start[3], {Key: "txnNumber", Value: "15"}},
+		{start[0], start[2], start[3], {Key: "txnNumber", Value: int64(-1)}},
+		{start[0], start[2], start[4], {Key: "autocommit", Value: true}},
+		{start[0], start[2], start[3], start[4], {Key: "startTransaction", Value: false}},
+		{start[0], start[3], start[4], {Key: "lsid", Value: bson.M{"id": session["id"], "uid": "other"}}},
+		{start[0], start[3], start[4], {Key: "lsid", Value: bson.M{"id": uuid}}},
+		{{Key: "commitTransaction", Value: 1}, start[1], start[2], start[3], start[4]},
+	} {
+		if _, ok := InspectLiveCommand(frame(OP_MSG, msgBody(document(t, d)))); ok {
+			t.Fatalf("invalid transaction accepted: %v", d)
+		}
+	}
+	for _, field := range start[1:] {
+		if _, ok := InspectLiveCommand(frame(OP_MSG, msgBody(document(t, append(start, field))))); ok {
+			t.Fatal("duplicate transaction field accepted", field.Key)
+		}
+	}
+}
+
 func BenchmarkLiveCommandInspection(b *testing.B) {
 	lsid := bson.M{"id": primitive.Binary{Subtype: 4, Data: make([]byte, 16)}}
 	body := msgBody(document(b, bson.D{{Key: "insert", Value: "orders"}, {Key: "lsid", Value: lsid}, {Key: "txnNumber", Value: int64(1)}, {Key: "$db", Value: "shop"}}))

@@ -52,6 +52,7 @@ targets:
 	}
 	l := &liveRoutes{cfg: cfg, router: network.Routes{Plan: p}}
 	a := &statusAPI{metrics: &plugins.Metrics{}, live: l}
+	check := "retryable_writes"
 	request := func(method, token, path string, want int) {
 		t.Helper()
 		req := httptest.NewRequest(method, path, nil)
@@ -70,7 +71,7 @@ targets:
 				t.Fatal(w.Body.String())
 			}
 		}
-		if want == 409 && !strings.Contains(w.Body.String(), `"check":"retryable_writes"`) {
+		if want == 409 && !strings.Contains(w.Body.String(), `"check":"`+check+`"`) {
 			t.Fatal(w.Body.String())
 		}
 	}
@@ -112,6 +113,15 @@ targets:
 		t.Fatal("failed reload changed routes")
 	}
 	targets[1].Writable = canWrite
+	check = "write_drain"
+	if _, err := p.Admit(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	call("POST", token, 409)
+	if st := p.Status(); st.Generation != 2 || st.InFlight != 1 || st.Writer != "old" {
+		t.Fatal(st)
+	}
+	check = "retryable_writes"
 	// No scanner goroutine in this fixture. Pending notifications must be
 	// visible to normal reloads and must never stall an explicit override.
 	release := p.ObserveSafety(routing.RetryableWrites)
@@ -130,6 +140,7 @@ targets:
 	request("POST", token, forced, 503)
 	targets[1].Writable = canWrite
 	request("POST", token, forced, 200)
+	p.Done(true)
 	call("POST", token, 409) // force is per request and never clears observations.
 	release()
 	if st := p.Status(); st.Writer != "new" || st.Delay != 0 || st.Generation != 3 || p.Read() != 1 {

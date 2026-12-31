@@ -52,9 +52,8 @@ type distribution struct {
 	next       atomic.Uint64
 }
 
-// CatchUp runs with write admission closed, after the old writer drained and
-// the configured delay elapsed. Returning an error vetoes publication. A CDC
-// integration must honor ctx and check the source watermark after drain.
+// CatchUp must honor ctx. Normally it runs after drain, within the pause.
+// A forced cutover can have outstanding writes. A hook can still veto it.
 type CatchUp func(ctx context.Context, from, to string) error
 
 type Plan struct {
@@ -69,6 +68,7 @@ type Plan struct {
 	switchingTo       string
 	drained, resume   chan struct{}
 	safety            safetyScan
+	txns              transactions
 }
 
 func New(targets []*Target, initial Selection) (*Plan, error) {
@@ -162,6 +162,13 @@ func (p *Plan) Writer() int { return p.current.Load().writer }
 func (p *Plan) Admit(ctx context.Context) (int, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if err := p.waitLocked(ctx); err != nil {
+		return 0, err
+	}
+	return p.admitLocked(), nil
+}
+
+func (p *Plan) waitLocked(ctx context.Context) error {
 	for p.resume != nil {
 		resume := p.resume
 		p.waiting++
@@ -173,21 +180,26 @@ func (p *Plan) Admit(ctx context.Context) (int, error) {
 		p.mu.Lock()
 		p.waiting--
 		if ctx.Err() != nil {
-			return 0, ctx.Err()
+			return ctx.Err()
 		}
 	}
-	if ctx.Err() != nil {
-		return 0, ctx.Err()
-	}
+	return ctx.Err()
+}
+
+func (p *Plan) admitLocked() int {
 	p.inFlight++
 	i := p.Writer()
 	p.Targets[i].Commands.Add(1)
-	return i, nil
+	return i
 }
 
 func (p *Plan) Done(confirmed bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.doneLocked(confirmed)
+}
+
+func (p *Plan) doneLocked(confirmed bool) {
 	p.inFlight--
 	if !confirmed {
 		p.unconfirmed++
@@ -211,17 +223,20 @@ func (p *Plan) Status() Status {
 }
 
 var (
-	ErrConflict    = errors.New("reload already running")
-	ErrInvalid     = errors.New("invalid routing plan")
-	ErrIdentity    = errors.New("changes to target URI or mode require a restart")
-	ErrForward     = errors.New("a forward target cannot be promoted")
-	ErrUnavailable = errors.New("candidate did not report a writable primary")
-	ErrUnconfirmed = errors.New("old writer outcome unknown during drain")
-	ErrCDC         = errors.New("CDC readiness check failed")
+	ErrConflict     = errors.New("reload already running")
+	ErrInvalid      = errors.New("invalid routing plan")
+	ErrIdentity     = errors.New("changes to target URI or mode require a restart")
+	ErrForward      = errors.New("a forward target cannot be promoted")
+	ErrUnavailable  = errors.New("candidate did not report a writable primary")
+	ErrDrainTimeout = &SafetyError{Check: "write_drain", remedy: "old writer did not drain within switch-delay"}
+	ErrUnconfirmed  = &SafetyError{Check: "write_drain", remedy: "old writer outcome unknown during drain"}
+	ErrCDC          = errors.New("CDC readiness check failed")
 )
 
+const probeTimeout = 3 * time.Second
+
 func (p *Plan) probe(ctx context.Context, i int) error {
-	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
 	t := p.Targets[i]
 	if t.Writable == nil || t.Writable(ctx) != nil || ctx.Err() != nil {
@@ -234,8 +249,8 @@ func (p *Plan) Reload(ctx context.Context, s Selection, hook CatchUp) error {
 	return p.reload(ctx, s, hook, false)
 }
 
-// ForceReload bypasses only the safety scan for this request.
-// It never bypasses target validation, write draining or a CDC veto.
+// ForceReload bypasses the safety scan, including incomplete or uncertain
+// writes, for one switch. It never bypasses validation or a CDC veto.
 func (p *Plan) ForceReload(ctx context.Context, s Selection, hook CatchUp) error {
 	return p.reload(ctx, s, hook, true)
 }
@@ -303,6 +318,30 @@ func (p *Plan) reload(ctx context.Context, s Selection, hook CatchUp, force bool
 	if err = p.probe(ctx, next.writer); err != nil {
 		return err
 	}
+	err = p.pause(ctx, old, next, hook, force)
+	publish = err == nil
+	return err
+}
+
+// pause closes admission. Its caller always publishes or rolls back and
+// releases waiting sockets together under the admission lock.
+func (p *Plan) pause(ctx context.Context, old, next *distribution, hook CatchUp, force bool) error {
+	delay := next.Delay
+	// A zero-length pause has no room for I/O. If a hook is installed,
+	// check it optimistically and verify that the writer stayed idle.
+	var commands uint64
+	if delay == 0 && hook != nil {
+		p.mu.Lock()
+		busy := p.inFlight != 0
+		commands = p.Targets[old.writer].Commands.Load()
+		p.mu.Unlock()
+		if busy && !force {
+			return ErrDrainTimeout
+		}
+		if hook(ctx, old.Writer, next.Writer) != nil {
+			return ErrCDC
+		}
+	}
 	p.mu.Lock()
 	if !force {
 		p.safety.collectLocked()
@@ -311,37 +350,77 @@ func (p *Plan) reload(ctx context.Context, s Selection, hook CatchUp, force bool
 		p.mu.Unlock()
 		return ctx.Err()
 	}
+	if delay == 0 && !force && hook != nil && commands != p.Targets[old.writer].Commands.Load() {
+		p.mu.Unlock()
+		return ErrDrainTimeout
+	}
 	before := p.unconfirmed
+	deadline := time.Now().Add(delay)
 	drained := make(chan struct{})
 	p.drained, p.resume, p.switchingTo = drained, make(chan struct{}), next.Writer
-	if p.inFlight == 0 {
+	interrupt := p.txns.interrupt()
+	idle := p.inFlight == 0
+	if idle {
 		close(drained)
 	}
 	p.mu.Unlock()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-drained:
+	if interrupt != nil {
+		interrupt()
 	}
-	if p.Status().Unconfirmed != before {
-		return ErrUnconfirmed
+	if delay == 0 {
+		if !idle && !force {
+			return ErrDrainTimeout
+		}
+		return nil
 	}
-	timer := time.NewTimer(s.Delay)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
+
+	window, stop := context.WithDeadline(ctx, deadline)
+	defer stop()
+	if !force {
+		select {
+		case <-window.Done():
+			return ErrDrainTimeout
+		case <-drained:
+		}
+		if !time.Now().Before(deadline) {
+			return ErrDrainTimeout
+		}
+		p.mu.Lock()
+		unknown := p.unconfirmed != before
+		p.mu.Unlock()
+		if unknown {
+			return ErrUnconfirmed
+		}
 	}
-	if hook != nil && hook(ctx, old.Writer, next.Writer) != nil {
+	// Mandatory checks must fit into the same window. For a forced
+	// switch they can run while old writes are still outstanding.
+	if hook != nil && !withinWindow(window, func() error { return hook(window, old.Writer, next.Writer) }) {
 		return ErrCDC
 	}
-	if err = p.probe(ctx, next.writer); err != nil {
-		return err
+	// For long pauses keep the final probe close to publication.
+	if wait := time.Until(deadline) - probeTimeout; wait > 0 {
+		select {
+		case <-window.Done():
+			return ErrUnavailable
+		case <-time.After(wait):
+		}
 	}
-	if ctx.Err() != nil {
-		return ctx.Err()
+	if !withinWindow(window, func() error { return p.probe(window, next.writer) }) {
+		return ErrUnavailable
 	}
-	publish = true
+	<-window.Done() // publish at the deadline, unless the parent vetoed
 	return nil
+}
+
+// A slow callback can finish after rollback without blocking the next writer.
+func withinWindow(ctx context.Context, check func() error) bool {
+	deadline, _ := ctx.Deadline()
+	ok := make(chan bool, 1)
+	go func() { ok <- ctx.Err() == nil && check() == nil && time.Now().Before(deadline) }()
+	select {
+	case <-ctx.Done():
+		return false
+	case passed := <-ok:
+		return passed
+	}
 }

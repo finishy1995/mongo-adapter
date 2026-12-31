@@ -11,6 +11,7 @@ targets:
     priority: 50
     # read-percent: 20   # Only after CDC catch-up, on a trusted network.
 write-target: legacy
+# One pause including drain. A forced reload can leave old writes in flight.
 switch-delay: 100ms
 # Enable only on a trusted listener with no client-side authentication.
 # Mount a private bearer token file before enabling POST /reload.
