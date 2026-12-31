@@ -10,7 +10,6 @@ import (
 	"testing"
 
 	"finishy1995/mongo-adapter/network"
-	"finishy1995/mongo-adapter/plugins"
 	"finishy1995/mongo-adapter/routing"
 )
 
@@ -103,7 +102,7 @@ func TestInvalidTargets(t *testing.T) {
 		"targets: [{uri: 'mongodb://secret', mode: unknown}]",
 		"targets: [{uri: 'mongodb://user:secret@db', mode: forward}]",
 		strings.Replace(dualTargets, "40", "-1", 1), strings.Replace(dualTargets, "40", "101", 1),
-		strings.Replace(dualTargets, "40", "1.5", 1), strings.Replace(dualTargets, "20", "1", 1),
+		strings.Replace(dualTargets, "40", "1.5", 1),
 		strings.Replace(dualTargets, "parse", "forward", 1),
 		dualTargets + "  - {mode: parse, uri: 'mongodb://SHADOW.:27017'}\n",
 		dualTargets + "  - {mode: parse, uri: 'mongodb://legacy'}\n",
@@ -124,7 +123,7 @@ func TestInvalidTargets(t *testing.T) {
 }
 
 func TestTargetStatus(t *testing.T) {
-	cfg, err := configFromYAML(t, dualTargets+"  - {mode: parse, uri: 'mongodb://third'}\n")
+	cfg, err := configFromYAML(t, dualTargets+"  - {mode: parse, uri: 'mongodb://third', username: secretuser, password: secretpass}\n")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,7 +131,7 @@ func TestTargetStatus(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a := &statusAPI{metrics: &plugins.Metrics{}, live: &liveRoutes{router: network.Routes{Plan: p}}}
+	a := &liveRoutes{ctx: t.Context(), active: &routeSet{router: network.Routes{Plan: p}}}
 	p.Targets[2].Unavailable.Store(true)
 	if h := getStatus(t, a, "/health", 200); h["primary_ok"] != true || h["writer"] != "target-2" {
 		t.Fatal(h)

@@ -2,39 +2,62 @@ package network
 
 import (
 	"context"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/panjf2000/gnet/v2"
 )
 
-// The single socket event loop owns the client count. Only the activity
-// indicator is shared with the optional ticker.
+// Only connection lifecycle events and reconfiguration take the lock.
 type idleLoop struct {
-	clients int
-	stop    chan struct{}
-	traffic atomic.Bool
+	mu       sync.Mutex
+	clients  int
+	loop     gnet.EventLoop
+	override *time.Duration
+	stop     chan struct{}
+	traffic  atomic.Bool
 }
 
 func (w *idleLoop) open(loop gnet.EventLoop, interval time.Duration) {
-	if interval <= 0 {
-		return
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.override != nil {
+		interval = *w.override
 	}
 	w.clients++
 	if w.clients == 1 {
-		w.stop = make(chan struct{})
-		go w.run(loop, interval, w.stop)
+		w.loop = loop
+		w.restart(interval)
 	}
 }
 
 func (w *idleLoop) close() {
-	if w.stop == nil {
-		return
-	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	w.clients--
 	if w.clients == 0 {
+		w.loop = nil
+		w.restart(0)
+	}
+}
+
+func (s *Server) SetIdleWake(interval time.Duration) {
+	w := &s.waker
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.override = &interval
+	w.restart(interval)
+}
+
+func (w *idleLoop) restart(interval time.Duration) {
+	if w.stop != nil {
 		close(w.stop)
 		w.stop = nil
+	}
+	if w.clients > 0 && interval > 0 {
+		w.stop = make(chan struct{})
+		go w.run(w.loop, interval, w.stop)
 	}
 }
 

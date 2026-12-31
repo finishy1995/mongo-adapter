@@ -14,6 +14,8 @@ import (
 type Route struct {
 	Name        string `json:"name"`
 	URI         string `json:"-"`
+	Username    string `json:"-"`
+	Password    string `json:"-"`
 	Mode        string `json:"mode"`
 	Priority    int    `json:"priority"`
 	ReadPercent int    `json:"read_percent"`
@@ -57,9 +59,16 @@ type distribution struct {
 type CatchUp func(ctx context.Context, from, to string) error
 
 type Plan struct {
-	Targets   []*Target
-	fixed     map[string]Route
-	current   atomic.Pointer[distribution]
+	Targets []*Target
+	fixed   map[string]Route
+	current atomic.Pointer[distribution]
+	retired bool // protected by the shared admission lock
+	*admission
+}
+
+// All configuration generations share one write gate, including safety
+// observations, transactions and late completions from forced switches.
+type admission struct {
 	reloading atomic.Bool
 	// Protect admission only. No database call or timer runs under this lock.
 	mu                sync.Mutex
@@ -72,7 +81,7 @@ type Plan struct {
 }
 
 func New(targets []*Target, initial Selection) (*Plan, error) {
-	p := &Plan{Targets: targets, fixed: make(map[string]Route, len(targets))}
+	p := &Plan{admission: &admission{}, Targets: targets, fixed: make(map[string]Route, len(targets))}
 	p.safety.wake = make(chan struct{}, 1)
 	if len(targets) == 0 || len(targets) > 256 {
 		return nil, ErrInvalid
@@ -94,6 +103,11 @@ func New(targets []*Target, initial Selection) (*Plan, error) {
 	return p, nil
 }
 
+func (r Route) SameBackend(other Route) bool {
+	return r.Name == other.Name && r.Mode == other.Mode && r.URI == other.URI &&
+		r.Username == other.Username && r.Password == other.Password
+}
+
 func (p *Plan) Index(name string) int {
 	for i, t := range p.Targets {
 		if name == t.Name {
@@ -103,8 +117,7 @@ func (p *Plan) Index(name string) int {
 	return -1
 }
 
-// The stable slot owner for cursors is the startup target index. Only new
-// initial reads use the schedule, with ties broken in current priority order.
+// Only initial reads use this schedule. Ties follow current priority order.
 func (p *Plan) distribute(s Selection) (*distribution, error) {
 	s.Routes = slices.Clone(s.Routes)
 	d := &distribution{Selection: s, writer: p.Index(s.Writer)}
@@ -119,7 +132,7 @@ func (p *Plan) distribute(s Selection) (*distribution, error) {
 		if i < 0 || seen[i] || r.Effective < 0 || r.Effective > 100 {
 			return nil, ErrInvalid
 		}
-		if base := p.fixed[r.Name]; r.URI != base.URI || r.Mode != base.Mode {
+		if base := p.fixed[r.Name]; !r.SameBackend(base) {
 			return nil, ErrIdentity
 		}
 		ids[j], seen[i] = i, true
@@ -189,6 +202,9 @@ func (p *Plan) waitLocked(ctx context.Context) error {
 			return ctx.Err()
 		}
 	}
+	if p.retired {
+		return ErrRetired
+	}
 	return ctx.Err()
 }
 
@@ -231,8 +247,8 @@ func (p *Plan) Status() Status {
 var (
 	ErrConflict     = errors.New("reload already running")
 	ErrInvalid      = errors.New("invalid routing plan")
-	ErrIdentity     = errors.New("changes to target URI or mode require a restart")
-	ErrForward      = errors.New("a forward target cannot be promoted")
+	ErrIdentity     = errors.New("target changes require a new backend plan")
+	ErrRetired      = errors.New("select the current configuration before dispatch")
 	ErrUnavailable  = errors.New("candidate did not report a writable primary")
 	ErrDrainTimeout = &SafetyError{Check: "write_drain", remedy: "old writer did not drain within switch-delay"}
 	ErrUnconfirmed  = &SafetyError{Check: "write_drain", remedy: "old writer outcome unknown during drain"}
@@ -261,35 +277,57 @@ func (p *Plan) ForceReload(ctx context.Context, s Selection, hook CatchUp) error
 	return p.reload(ctx, s, hook, true)
 }
 
-func (p *Plan) reload(ctx context.Context, s Selection, hook CatchUp, force bool) (err error) {
-	if !p.reloading.CompareAndSwap(false, true) {
-		return ErrConflict
-	}
-	defer p.reloading.Store(false)
+func (p *Plan) reload(ctx context.Context, s Selection, hook CatchUp, force bool) error {
 	next, err := p.distribute(s)
 	if err != nil {
 		return err
 	}
+	return p.activate(ctx, p, next, false, hook, force, nil)
+}
+
+// Replace publishes a prepared, private plan. The callback must only swap
+// state, without blocking on network I/O. Waiting commands reselect before
+// sending any bytes. The replacement shares the old admission lock.
+func (p *Plan) Replace(ctx context.Context, prepared *Plan, deploymentChanged bool, hook CatchUp, force bool, publish func()) error {
+	if prepared == nil || prepared == p || publish == nil {
+		return ErrInvalid
+	}
+	prepared.admission = p.admission
+	return p.activate(ctx, prepared, prepared.current.Load(), deploymentChanged, hook, force, publish)
+}
+
+func (p *Plan) activate(ctx context.Context, dest *Plan, next *distribution, deploymentChanged bool, hook CatchUp, force bool, publish func()) (err error) {
+	if !p.reloading.CompareAndSwap(false, true) {
+		return ErrConflict
+	}
+	defer p.reloading.Store(false)
 	old := p.current.Load()
 	next.generation = old.generation + 1
-	if ctx.Err() != nil {
-		return ctx.Err()
+	commit := func() {
+		dest.current.Store(next)
+		if dest != p {
+			p.retired = true
+			publish()
+		}
 	}
-	if next.writer != old.writer && p.fixed[next.Writer].Mode == "forward" {
-		return ErrForward
-	}
-
 	p.mu.Lock()
+	if p.retired || ctx.Err() != nil {
+		p.mu.Unlock()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return ErrRetired
+	}
+	if !deploymentChanged && next.Writer == old.Writer {
+		commit()
+		p.mu.Unlock()
+		return nil
+	}
 	if !force {
 		if problem := p.safety.collectLocked(); problem != nil {
 			p.mu.Unlock()
 			return problem
 		}
-	}
-	if next.writer == old.writer {
-		p.current.Store(next)
-		p.mu.Unlock()
-		return nil
 	}
 	ctx, cancel := context.WithCancelCause(ctx)
 	if !force {
@@ -300,7 +338,7 @@ func (p *Plan) reload(ctx context.Context, s Selection, hook CatchUp, force bool
 	// A new risk observed during either probe, drain, delay or the CDC
 	// check vetoes this reload even if the client disconnects immediately.
 	// Decide and release the waiters under the same lock as observation.
-	publish := false
+	switched := false
 	defer func() {
 		p.mu.Lock()
 		if !force {
@@ -311,9 +349,9 @@ func (p *Plan) reload(ctx context.Context, s Selection, hook CatchUp, force bool
 			err = problem
 		} else if ctx.Err() != nil {
 			err = ctx.Err()
-		} else if publish {
-			p.Targets[next.writer].Unavailable.Store(false)
-			p.current.Store(next)
+		} else if switched {
+			dest.Targets[next.writer].Unavailable.Store(false)
+			commit()
 		}
 		if p.resume != nil {
 			close(p.resume)
@@ -321,17 +359,17 @@ func (p *Plan) reload(ctx context.Context, s Selection, hook CatchUp, force bool
 		}
 		p.mu.Unlock()
 	}()
-	if err = p.probe(ctx, next.writer); err != nil {
+	if err = dest.probe(ctx, next.writer); err != nil {
 		return err
 	}
-	err = p.pause(ctx, old, next, hook, force)
-	publish = err == nil
+	err = p.pause(ctx, dest, old, next, hook, force)
+	switched = err == nil
 	return err
 }
 
 // pause closes admission. Its caller always publishes or rolls back and
 // releases waiting sockets together under the admission lock.
-func (p *Plan) pause(ctx context.Context, old, next *distribution, hook CatchUp, force bool) error {
+func (p *Plan) pause(ctx context.Context, dest *Plan, old, next *distribution, hook CatchUp, force bool) error {
 	delay := next.Delay
 	// A zero-length pause has no room for I/O. If a hook is installed,
 	// check it optimistically and verify that the writer stayed idle.
@@ -411,7 +449,7 @@ func (p *Plan) pause(ctx context.Context, old, next *distribution, hook CatchUp,
 		case <-time.After(wait):
 		}
 	}
-	if !withinWindow(window, func() error { return p.probe(window, next.writer) }) {
+	if !withinWindow(window, func() error { return dest.probe(window, next.writer) }) {
 		return ErrUnavailable
 	}
 	<-window.Done() // publish at the deadline, unless the parent vetoed

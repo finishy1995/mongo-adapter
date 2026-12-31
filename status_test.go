@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -12,10 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"finishy1995/mongo-adapter/plugins"
 	"finishy1995/mongo-adapter/protocol"
-
-	"go.mongodb.org/mongo-driver/mongo/integration/mtest"
 )
 
 func getStatus(t *testing.T, api http.Handler, path string, want int) map[string]any {
@@ -33,11 +31,20 @@ func getStatus(t *testing.T, api http.Handler, path string, want int) map[string
 }
 
 func TestStatusAPI(t *testing.T) {
-	a := &statusAPI{metrics: &plugins.Metrics{}, started: time.Now()}
+	t.Chdir(t.TempDir())
+	cfg, err := parseConfig([]string{"-uri=" + probeOnlyNode(t), "-listen=127.0.0.1:0"}, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := openRoutes(t.Context(), cfg, make(chan struct{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.close()
 	if h := getStatus(t, a, "/health", 503); h["healthy"] != false || h["primary_ok"] != false {
 		t.Fatal(h)
 	}
-	a.primaryOK.Store(true)
+	a.current().router.Plan.Targets[0].Unavailable.Store(false)
 	a.metrics.Observe(protocol.RequestEvent{Command: "insert", Success: true})
 	a.metrics.Observe(protocol.RequestEvent{Command: "delete"})
 	if h := getStatus(t, a, "/health", 200); h["traffic"] != nil || h["target_ok"] != nil || h["mode"] != "translation" {
@@ -105,23 +112,26 @@ func TestHTTPStartup(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ln.Close()
-	cfg := config{httpListen: ln.Addr().String(), metrics: &plugins.Metrics{}, mirrorURI: "mongodb+srv://user:secret@domain.invalid"}
-	ready := make(chan struct{})
-	if stop, err := startHTTP(t.Context(), cfg, nil, nil, ready); err == nil {
-		stop()
-		t.Fatal("ignored HTTP bind conflict")
-	} else if strings.Contains(err.Error(), "secret") {
-		t.Fatal("leaked credentials")
-	}
-	cfg.httpListen = "127.0.0.1:0"
-	mt := mtest.New(t, mtest.NewOptions().ClientType(mtest.Mock).ShareClient(true))
-	previous := protocol.RegisterMongoDB(mt.Client)
-	t.Cleanup(func() { protocol.RegisterMongoDB(previous) })
-	mt.AddMockResponses(mtest.CreateSuccessResponse())
-	stop, err := startHTTP(t.Context(), cfg, nil, nil, ready)
+	t.Chdir(t.TempDir())
+	cfg, err := parseConfig([]string{"-uri=" + probeOnlyNode(t), "-listen=127.0.0.1:0", "-http-listen=" + ln.Addr().String()}, io.Discard)
 	if err != nil {
 		t.Fatal(err)
 	}
+	ready := make(chan struct{})
+	l, err := openRoutes(t.Context(), cfg, ready)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.close()
+	if err := l.start(); err == nil || strings.Contains(err.Error(), "mongodb://") {
+		t.Fatal("ignored HTTP bind conflict or leaked URI", err)
+	}
+	l.active.cfg.httpListen = "127.0.0.1:0"
+	if err := l.start(); err != nil {
+		t.Fatal(err)
+	}
 	close(ready)
-	stop()
+	if len(l.current().adminToken) < 16 {
+		t.Fatal("missing default token")
+	}
 }

@@ -15,14 +15,14 @@ import (
 	"time"
 
 	"finishy1995/mongo-adapter/library/log"
-	"finishy1995/mongo-adapter/network"
 	"finishy1995/mongo-adapter/plugins"
-	"finishy1995/mongo-adapter/protocol"
 )
+
+const defaultAdminFile = ".mongo-adapter/admin.token"
 
 type config struct {
 	uri, listen, expose, logLevel           string
-	httpListen, tokenFile, pluginNames      string
+	httpListen, pluginNames                 string
 	writer, mirrorURI                       string
 	authEnabled                             bool
 	authFile, adminTokenFile                string
@@ -39,8 +39,8 @@ func parseConfig(args []string, stderr io.Writer) (config, error) {
 	cfg.args = slices.Clone(args)
 	flags := flag.NewFlagSet("mongo-adapter", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
-	path := flags.String("config", "", "YAML file with targets (name, mode, uri, priority, read-percent) and optional flag settings")
-	flags.StringVar(&cfg.httpListen, "http-listen", "", "private status and administration listener")
+	path := flags.String("config", "", "YAML file with targets (name, mode, uri, username, password, priority, read-percent) and optional flag settings")
+	flags.StringVar(&cfg.httpListen, "http-listen", "127.0.0.1:0", "private status and administration listener")
 	flags.StringVar(&cfg.uri, "uri", "", "upstream MongoDB URI (required without YAML targets)")
 	flags.StringVar(&cfg.listen, "listen", "0.0.0.0:27017", "local listen address")
 	flags.StringVar(&cfg.expose, "expose", "127.0.0.1:27017", "address advertised to clients")
@@ -48,10 +48,9 @@ func parseConfig(args []string, stderr io.Writer) (config, error) {
 	flags.StringVar(&cfg.mirrorURI, "mirror-uri", "", "legacy secondary read URI, never receives mirrored writes")
 	split := flags.String("read-split", "100:0", "legacy read percentages, e.g. 30:70")
 	flags.StringVar(&cfg.writer, "write-target", "", "writer name (default highest priority)")
-	flags.StringVar(&cfg.tokenFile, "reload-token-file", "", "bearer token file to enable POST /reload on a trusted listener")
 	flags.BoolVar(&cfg.authEnabled, "auth-enabled", false, "require MongoDB SCRAM login on every application socket")
-	flags.StringVar(&cfg.authFile, "auth-file", ".mongo-adapter/users.json", "private application SCRAM verifier file")
-	flags.StringVar(&cfg.adminTokenFile, "admin-token-file", "", "private bearer token file for /auth/users")
+	flags.StringVar(&cfg.authFile, "auth-file", ".mongo-adapter/users.json", "private account file with sealed credentials")
+	flags.StringVar(&cfg.adminTokenFile, "admin-token-file", defaultAdminFile, "private bearer token file for /reload and /auth/users")
 	flags.DurationVar(&cfg.switchDelay, "switch-delay", 100*time.Millisecond, "write pause including drain, force switches at the deadline even with outstanding writes")
 	flags.DurationVar(&cfg.readTimeout, "read-timeout", 10*time.Second, "timeout for driver-routed reads")
 	flags.DurationVar(&cfg.relayIdleWake, "relay-idle-wake", 0, "local idle event loop wake interval (0 disables)")
@@ -73,6 +72,11 @@ func parseConfig(args []string, stderr io.Writer) (config, error) {
 			return cfg, err
 		}
 	}
+	switch strings.ToUpper(cfg.logLevel) {
+	case "DEBUG", "INFO", "WARN", "WARNING", "ERROR":
+	default:
+		return cfg, errors.New("invalid loglevel, use DEBUG, INFO, WARN or ERROR")
+	}
 	if cfg.relayIdleWake < 0 {
 		return cfg, errors.New("-relay-idle-wake must be non-negative")
 	}
@@ -84,14 +88,11 @@ func parseConfig(args []string, stderr io.Writer) (config, error) {
 	if cfg.switchDelay < 0 || cfg.switchDelay > time.Hour || cfg.readTimeout <= 0 {
 		return cfg, errors.New("switch-delay must be 0..1h and read-timeout must be positive")
 	}
-	if cfg.tokenFile != "" && (*path == "" || cfg.httpListen == "" || len(cfg.targets) < 2) {
-		return cfg, errors.New("-reload-token-file requires -config, -http-listen and multiple targets")
-	}
-	if cfg.adminTokenFile != "" && (!cfg.authEnabled || cfg.httpListen == "") {
-		return cfg, errors.New("-admin-token-file requires -auth-enabled and -http-listen")
+	if strings.TrimSpace(cfg.httpListen) == "" || strings.TrimSpace(cfg.adminTokenFile) == "" {
+		return cfg, errors.New("http-listen and admin-token-file must not be empty")
 	}
 	if cfg.authEnabled && strings.TrimSpace(cfg.authFile) == "" {
-		return cfg, errors.New("-auth-file must name a private SCRAM verifier file")
+		return cfg, errors.New("-auth-file must name a private account file")
 	}
 	cfg.metrics, err = plugins.New(cfg.pluginNames)
 	return cfg, err
@@ -116,54 +117,7 @@ func serve(cfg config) error {
 	log.SetLevelWithString(cfg.logLevel)
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
-	if cfg.httpListen != "" && cfg.metrics == nil {
-		cfg.metrics = &plugins.Metrics{}
-	}
-	var hook protocol.Hook
-	if cfg.metrics != nil {
-		go cfg.metrics.Run(ctx)
-		hook = cfg.metrics.Observe
-	}
-	if len(cfg.targets) > 1 || cfg.authEnabled {
-		return serveRoutes(ctx, cfg, hook)
-	}
-	var rs *network.ReplicaSet
-	var err error
-	if cfg.setName != "" {
-		rs, err = network.MonitorReplicaSet(ctx, cfg.seeds, cfg.setName, cfg.allowMember)
-		if err != nil {
-			return err
-		}
-		defer rs.Close()
-	}
-	if cfg.targets[0].Mode == modeParse {
-		if err := protocol.RegisterMongoDBByURI(cfg.uri); err != nil {
-			// Driver parse errors may include credentials from the URI.
-			return errors.New("cannot initialize MongoDB client, check primary uri or -uri")
-		}
-		defer protocol.DisconnectMongoDB(context.Background())
-		previous := protocol.RegisterExposeAddress(cfg.expose)
-		defer protocol.RegisterExposeAddress(previous)
-	}
-	ready := make(chan struct{})
-	if cfg.httpListen != "" {
-		stop, err := startHTTP(ctx, cfg, nil, rs, ready)
-		if err != nil {
-			return err
-		}
-		defer stop()
-	}
-	onBoot := func() { close(ready) }
-	if cfg.targets[0].Mode == modeForward {
-		relay := network.Relay{Primary: cfg.primary, ReplicaSet: rs, Expose: cfg.expose, Hook: hook, IdleWake: cfg.relayIdleWake}
-		return relay.ListenAndServeContext(ctx, cfg.listen, onBoot)
-	}
-	var hooks []protocol.Hook
-	if hook != nil {
-		hooks = append(hooks, hook)
-	}
-	target := network.Server{IdleWake: cfg.relayIdleWake}
-	return target.Serve(ctx, cfg.listen, protocol.NewServer(hooks...), onBoot)
+	return serveRoutes(ctx, cfg)
 }
 
 func run(args []string, stderr io.Writer) int {

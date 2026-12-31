@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"net"
 	"os"
 	"runtime"
 	"sync"
@@ -83,6 +84,22 @@ func run(ctx context.Context, address string, handler gnet.EventHandler, ready f
 		}
 	}()
 	return gnet.Run(l, "tcp://"+address, append(opts, gnet.WithLogLevel(logging.ErrorLevel))...)
+}
+
+// BoundAddress resolves an ephemeral listener during the ready callback.
+func (s *Server) BoundAddress() (string, error) {
+	fd, err := s.eng.Dup()
+	if err != nil {
+		return "", err
+	}
+	f := os.NewFile(uintptr(fd), "adapter")
+	defer f.Close()
+	ln, err := net.FileListener(f)
+	if err != nil {
+		return "", err
+	}
+	defer ln.Close()
+	return ln.Addr().String(), nil
 }
 
 func (s *Server) OnBoot(eng gnet.Engine) (action gnet.Action) {
@@ -233,9 +250,7 @@ func (d *translation) Run(ctx context.Context) error {
 }
 
 func (s *Server) OnTraffic(c gnet.Conn) gnet.Action {
-	if s.IdleWake > 0 {
-		s.waker.traffic.Store(true)
-	}
+	s.waker.traffic.Store(true)
 	return c.Context().(*translation).start()
 }
 

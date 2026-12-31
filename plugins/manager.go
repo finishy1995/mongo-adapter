@@ -34,6 +34,13 @@ type Traffic struct {
 	MaxMS    float64 `json:"max_ms"`
 }
 
+// Configure swaps the optional log streams without resetting HTTP counts.
+func (m *Metrics) Configure(next *Metrics) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.status, m.tps = next != nil && next.status, next != nil && next.tps
+}
+
 // No request bodies or collection names are retained.
 type window struct {
 	count, success               int64

@@ -101,13 +101,24 @@ func runCommand(ctx context.Context, database, name string, cmd any, handshake b
 	if !handshake {
 		return result, nil
 	}
-	return helloReply(name, result, ctx.Value(liveHelloKey{}) == true, nil), nil
+	return helloReply(ctx, name, result, ctx.Value(liveHelloKey{}) == true, nil), nil
 }
 
-func helloReply(name string, result bson.Raw, replica bool, mechanisms any) bson.Raw {
+type exposureKey struct{}
+
+// WithExposure confines discovery to the current configuration snapshot.
+func WithExposure(ctx context.Context, address string) context.Context {
+	return context.WithValue(ctx, exposureKey{}, address)
+}
+
+func helloReply(ctx context.Context, name string, result bson.Raw, replica bool, mechanisms any) bson.Raw {
+	address, ok := ctx.Value(exposureKey{}).(string)
+	if !ok || address == "" {
+		address = exposeAddr
+	}
 	// Advertise only the adapter, even when the upstream is a replica set.
 	response := bson.M{
-		"ok": 1, "hosts": []string{exposeAddr}, "primary": exposeAddr, "me": exposeAddr,
+		"ok": 1, "hosts": []string{address}, "primary": address, "me": address,
 	}
 	if mechanisms != nil {
 		response["saslSupportedMechs"] = mechanisms

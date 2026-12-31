@@ -23,7 +23,7 @@ type loginState struct {
 }
 
 type loginAttempt struct {
-	writer  int
+	writer  *Backend
 	db      string
 	id      int32
 	local   *auth.Conversation
@@ -44,34 +44,41 @@ func (r *Routes) SetUser(ctx context.Context, p auth.Principal, password string)
 		return auth.ErrInvalid
 	}
 	i := r.Plan.Writer()
-	b := &r.Backends[i]
+	b := r.Backends[i]
 	var source string
 	if b.Address != "" {
-		check, cancel := context.WithTimeout(ctx, 5*time.Second)
-		defer cancel()
-		addr := b.Address
-		if b.ReplicaSet != nil {
-			var err error
-			addr, _, err = b.ReplicaSet.selectPrimary(check)
-			if err != nil {
-				return auth.ErrLogin
-			}
-		}
-		opts := options.Client().SetHosts([]string{addr}).SetDirect(true).SetRetryWrites(false).SetRetryReads(false).
-			SetAuth(options.Credential{Username: p.Username, Password: password, AuthSource: p.Database})
-		client, err := mongo.Connect(check, opts)
-		if err != nil {
-			return auth.ErrLogin
-		}
-		defer client.Disconnect(check)
-		doc, err := client.Database("admin").RunCommand(check, bson.D{{Key: "connectionStatus", Value: 1}}).Raw()
-		got, ok := protocol.AuthenticatedUser(doc)
-		if err != nil || !ok || got != p || r.Plan.Writer() != i {
+		if b.verifySource(ctx, p, password) != nil || r.Plan.Writer() != i {
 			return auth.ErrLogin
 		}
 		source = b.sourceID()
 	}
 	return r.Auth.Set(p, password, source)
+}
+
+func (b *Backend) verifySource(ctx context.Context, p auth.Principal, password string) error {
+	check, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	addr := b.Address
+	if b.ReplicaSet != nil {
+		var err error
+		addr, _, err = b.ReplicaSet.selectPrimary(check)
+		if err != nil {
+			return auth.ErrLogin
+		}
+	}
+	opts := options.Client().SetHosts([]string{addr}).SetDirect(true).SetRetryWrites(false).SetRetryReads(false).
+		SetAuth(options.Credential{Username: p.Username, Password: password, AuthSource: p.Database})
+	client, err := mongo.Connect(check, opts)
+	if err != nil {
+		return auth.ErrLogin
+	}
+	defer client.Disconnect(check)
+	doc, err := client.Database("admin").RunCommand(check, bson.D{{Key: "connectionStatus", Value: 1}}).Raw()
+	got, ok := protocol.AuthenticatedUser(doc)
+	if err != nil || !ok || got != p {
+		return auth.ErrLogin
+	}
+	return nil
 }
 
 func clearLogin(session *protocol.Session, socket *routedSocket) {
@@ -108,11 +115,11 @@ func (r *Routes) login(ctx context.Context, server *protocol.Server, session *pr
 		return denyLogin(server, session, socket, frame, name, 18), true
 	}
 	i := r.Plan.Writer()
-	b := &r.Backends[i]
+	b := r.Backends[i]
 	call, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	if protocol.IsHandshake(name) {
-		return server.LoginHello(protocol.WithClient(call, b.Client), frame, cmd, b.Address != "", r.Switchable || b.Address != ""), true
+		return server.LoginHello(protocol.WithClient(call, b.Client), frame, cmd, b.Address != "", true), true
 	}
 	if name == "logout" {
 		if !r.Auth.Active(state.account) {
@@ -123,8 +130,8 @@ func (r *Routes) login(ctx context.Context, server *protocol.Server, session *pr
 	}
 	if name == "saslStart" {
 		clearLogin(session, socket)
-		state.pending = &loginAttempt{writer: i, db: cmd.Database, id: 1, version: r.Auth.Version()}
-	} else if a := state.pending; a == nil || a.writer != i || a.id != cmd.ID || a.db != cmd.Database {
+		state.pending = &loginAttempt{writer: b, db: cmd.Database, id: 1, version: r.Auth.Version()}
+	} else if a := state.pending; a == nil || a.writer != b || a.id != cmd.ID || a.db != cmd.Database {
 		return denyLogin(server, session, socket, frame, name, 18), true
 	}
 	var reply protocol.Response
@@ -190,9 +197,17 @@ func (r *Routes) sourceLogin(ctx context.Context, server *protocol.Server, socke
 	status := socket.receive(ctx, server, identityRequest, "connectionStatus", time.Now(), b)
 	p, ok := protocol.AuthenticatedUser(protocol.ReplyDocument(status.PrimaryReply(), false))
 	account := r.Auth.Lookup(p)
-	if !ok || status.More || a.steps < 2 || p.Database != a.db || account == nil ||
-		account.Forward != b.sourceID() || a.version != r.Auth.Version() {
+	if !ok || status.More || a.steps < 2 || p.Database != a.db || account == nil || a.version != r.Auth.Version() {
 		return protocol.Response{}, false
+	}
+	// A parsed writer may have enrolled this user before the forward
+	// endpoint was added. Check the enrollment against the new authority
+	// too, so sharing a username alone never confers access.
+	if account.Forward != b.sourceID() {
+		password, err := r.Auth.Credential(account)
+		if err != nil || b.verifySource(ctx, p, password) != nil || !r.Auth.Active(account) {
+			return protocol.Response{}, false
+		}
 	}
 	socket.login = loginState{account: account, raw: true}
 	return resp, true

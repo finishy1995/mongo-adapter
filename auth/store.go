@@ -3,6 +3,7 @@ package auth
 
 import (
 	"bytes"
+	"crypto/cipher"
 	"crypto/md5" // Required by MongoDB SCRAM-SHA-1 password preparation.
 	"crypto/rand"
 	"encoding/hex"
@@ -29,7 +30,7 @@ const (
 
 var (
 	ErrInvalid = errors.New("invalid MongoDB account or password")
-	ErrStore   = errors.New("cannot read or persist private SCRAM verifiers")
+	ErrStore   = errors.New("cannot read or persist private account data")
 	ErrLogin   = errors.New("authentication failed")
 )
 
@@ -65,6 +66,7 @@ type Account struct {
 	Modern  verifier `json:"SCRAM-SHA-256"`
 	Legacy  verifier `json:"SCRAM-SHA-1"`
 	Forward string   `json:"forward,omitempty"`
+	Sealed  []byte   `json:"sealed,omitempty"`
 }
 
 type disk struct {
@@ -80,6 +82,7 @@ type accounts struct {
 type Store struct {
 	path  string
 	mu    sync.Mutex
+	key   cipher.AEAD
 	users atomic.Pointer[accounts]
 }
 
@@ -101,11 +104,19 @@ func Open(path string) (*Store, error) {
 	var file disk
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
-	if dec.Decode(&file) != nil || dec.Decode(new(any)) != io.EOF || file.Version != 1 || file.Users == nil {
+	if dec.Decode(&file) != nil || dec.Decode(new(any)) != io.EOF || file.Version != 2 || file.Users == nil {
 		return nil, ErrStore
 	}
 	for _, user := range file.Users {
 		if user == nil || !user.Valid() || !user.Modern.valid(32) || !user.Legacy.valid(20) || users[user.Principal] != nil {
+			return nil, ErrStore
+		}
+		if len(user.Sealed) == 0 || s.loadKey(false) != nil {
+			return nil, ErrStore
+		}
+		plain, err := s.key.Open(nil, nil, user.Sealed, user.binding())
+		clear(plain)
+		if err != nil || len(plain) == 0 || len(plain) > 4096 {
 			return nil, ErrStore
 		}
 		users[user.Principal] = user
@@ -157,6 +168,9 @@ func (s *Store) Set(p Principal, password, forward string) error {
 	if a.Legacy, err = derive(legacy, 10000); err != nil {
 		return err
 	}
+	if err := s.seal(a, password); err != nil {
+		return err
+	}
 	return s.replace(p, a)
 }
 
@@ -177,7 +191,7 @@ func (s *Store) replace(p Principal, a *Account) error {
 	} else {
 		next[p] = a
 	}
-	file := disk{Version: 1, Users: make([]*Account, 0, len(next))}
+	file := disk{Version: 2, Users: make([]*Account, 0, len(next))}
 	for _, user := range next {
 		file.Users = append(file.Users, user)
 	}

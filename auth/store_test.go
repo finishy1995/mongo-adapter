@@ -133,3 +133,46 @@ func TestRejectBadStoreAndCredentials(t *testing.T) {
 		t.Fatal("published failed write")
 	}
 }
+
+func TestSealedCredential(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "users.json")
+	p := Principal{"app", "shop"}
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const password = "test:only/@%+ 中文"
+	if err := s.Set(p, password, "forward"); err != nil {
+		t.Fatal(err)
+	}
+	s, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := s.Lookup(p)
+	if got, err := s.Credential(original); err != nil || got != password {
+		t.Fatal("credential did not survive restart")
+	}
+	key := path + ".key"
+	if st, err := os.Stat(key); err != nil || st.Mode().Perm() != 0600 || st.Size() != 32 {
+		t.Fatal("invalid key permissions", err)
+	}
+	if err := s.Set(p, "new-password", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Credential(original); err != ErrLogin {
+		t.Fatal("revoked credential still usable")
+	}
+	if err := os.WriteFile(key, bytes.Repeat([]byte{17}, 32), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(path); err != ErrStore {
+		t.Fatal("wrong key accepted")
+	}
+	if err := os.Rename(key, key+".backup"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(path); err != ErrStore {
+		t.Fatal("missing key silently replaced")
+	}
+}

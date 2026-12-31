@@ -64,6 +64,12 @@ type liveCursor struct {
 	updated                 time.Time
 }
 
+func (r *Cursors) Has(id int64) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.cursors[id] != nil
+}
+
 func (r *Cursors) take(id int64, c protocol.RoutedCommand) *liveCursor {
 	r.mu.Lock()
 	defer r.mu.Unlock()

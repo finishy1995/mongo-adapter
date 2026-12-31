@@ -16,34 +16,39 @@ import (
 	"go.mongodb.org/mongo-driver/mongo"
 )
 
-// Routes owns stable connections and cursor pools. Plan replaces just the
-// target selection, so changing priority never reassigns an existing cursor.
+// Routes is immutable after publication. Unchanged backends are shared.
 type Routes struct {
-	Auth       *auth.Store
-	Plan       *routing.Plan
-	Backends   []Backend
-	Switchable bool
-	Timeout    time.Duration
-	Observe    func(string, []byte)
-	native     nativeCursors
+	Auth     *auth.Store
+	Plan     *routing.Plan
+	Backends []*Backend
+	Expose   string
+	Timeout  time.Duration
+	Observe  func(string, []byte)
+	Native   *NativeCursors
 }
 
 type Backend struct {
-	Client  *mongo.Client
-	Cursors routing.Cursors
+	ID       uint64
+	accounts *accountClients
+	Client   *mongo.Client
+	Cursors  routing.Cursors
 	// A forward backend additionally owns one wire connection per client.
 	Address    string
 	ReplicaSet *ReplicaSet
-	Expose     string
+	Lifetime   context.Context
 }
 
 type routedSocket struct {
+	store        *auth.Store
+	upstream     *Backend
+	reselect     bool
 	login        loginState
 	conn         net.Conn
 	stop         func() bool
 	endRetryScan func()
 	stream       *Backend
 	streamName   string
+	expose       string
 }
 
 func (d *routedSocket) close() {
@@ -56,6 +61,7 @@ func (d *routedSocket) close() {
 
 func (d *routedSocket) retireUpstream() {
 	d.login.raw = false
+	d.upstream = nil
 	if d.stop != nil {
 		d.stop()
 		d.stop = nil
@@ -68,35 +74,58 @@ func (d *routedSocket) retireUpstream() {
 }
 
 func (r *Routes) open(server *protocol.Server, session *protocol.Session) (func(context.Context, []byte) protocol.Response, func()) {
-	var socket routedSocket
-	return func(ctx context.Context, frame []byte) protocol.Response {
-		return r.execute(ctx, server, session, &socket, frame)
-	}, socket.close
+	return RouteSource(func() (*Routes, func()) { return r, func() {} }).open(server, session)
+}
+
+func (d *routedSocket) accountID() string {
+	if d.login.account == nil {
+		return ""
+	}
+	return string(d.login.account.Modern.Salt)
 }
 
 type driverCursor struct{ *mongo.Cursor }
 
 func (c driverCursor) Document() bson.Raw { return c.Current }
 
+func (r *Routes) cursorIndex(id int64) int {
+	// The original slot is a hint. A reorder or membership change can
+	// move the same pool to a different slot.
+	hint := int(uint64(id) >> 40 & 255)
+	if hint < len(r.Backends) && r.Backends[hint].Cursors.Has(id) {
+		return hint
+	}
+	for i, backend := range r.Backends {
+		if backend.Cursors.Has(id) {
+			return i
+		}
+	}
+	return len(r.Backends)
+}
+
 func (r *Routes) cursorOwner(id int64) *routing.Cursors {
-	i := int(uint64(id) >> 40 & 255)
+	i := r.cursorIndex(id)
 	if i >= len(r.Backends) {
 		return nil
 	}
 	return &r.Backends[i].Cursors
 }
 
-func (r *Routes) parsedRead(ctx context.Context, i int, c protocol.RoutedCommand) []byte {
+func (r *Routes) parsedRead(ctx context.Context, i int, c protocol.RoutedCommand, account *auth.Account) []byte {
 	if i >= len(r.Backends) {
 		return c.ReadReply(routing.ReadError(43, "cursor not found"), 0)
 	}
-	b := &r.Backends[i]
+	b := r.Backends[i]
 	var doc bson.Raw
 	var offset int32
 	var err error
 	ctx, cancel := context.WithTimeout(ctx, r.Timeout)
 	defer cancel()
-	db := b.Client.Database(c.Database)
+	client, err := b.applicationClient(ctx, account)
+	if err != nil {
+		return c.ReadReply(routing.ReadError(18, "target authentication failed"), 0)
+	}
+	db := client.Database(c.Database)
 	switch c.Name {
 	case "find", "aggregate", "getMore":
 		doc, offset, err = b.Cursors.Batch(ctx, c, uint64(i), func() (routing.Cursor, error) {
@@ -123,8 +152,14 @@ func (r *Routes) parsedRead(ctx context.Context, i int, c protocol.RoutedCommand
 // Only a fully inspected read is eligible for another target. Unknown commands,
 // DDL, writes in pipelines and legacy writes all take the writer admission path.
 func (r *Routes) execute(ctx context.Context, server *protocol.Server, session *protocol.Session, socket *routedSocket, frame []byte) protocol.Response {
+	again := socket.reselect
+	socket.reselect = false
 	start := time.Now()
 	name, _ := protocol.CommandName(frame)
+	if protocol.IsHandshake(name) {
+		socket.expose = r.Expose
+		ctx = protocol.WithExposure(ctx, r.Expose)
+	}
 	if r.Auth != nil {
 		if resp, handled := r.login(ctx, server, session, socket, frame, name); handled {
 			return resp
@@ -136,28 +171,27 @@ func (r *Routes) execute(ctx context.Context, server *protocol.Server, session *
 		}
 		return server.Execute(ctx, session, nil) // exhaust owns its original client
 	}
-	var command protocol.LiveCommand
-	if r.Switchable || r.Auth != nil {
-		var ok bool
-		command, ok = protocol.InspectLiveCommand(frame)
-		if !ok {
-			return server.CommandFailure(frame, name, 20, "unsupported live command, authentication or invalid transaction metadata")
+	// A single raw endpoint can still negotiate native authentication.
+	// No SASL frame ever reaches a shared parsed pool.
+	if r.Auth == nil && len(r.Backends) == 1 && r.Backends[0].Address != "" &&
+		(protocol.IsHandshake(name) || name == "saslStart" || name == "saslContinue" || name == "logout") {
+		if _, ok := protocol.InspectLogin(frame, name); !ok {
+			return server.CommandFailure(frame, name, 18, "invalid authentication command")
 		}
-		if r.Switchable && command.Retryable && socket.endRetryScan == nil {
-			socket.endRetryScan = r.Plan.ObserveSafety(routing.RetryableWrites)
-		}
-	}
-	if r.Observe != nil {
-		r.Observe(name, frame)
-	}
-	if command.Transaction && !r.Switchable && r.Backends[r.Plan.Writer()].Address == "" {
-		return server.CommandFailure(frame, name, 20, "fixed parsed routes do not support transactions")
-	}
-	// Enabling authentication on a single target must not introduce
-	// split-read cursor rewriting or change its translation policy.
-	if len(r.Backends) == 1 && r.Auth != nil {
-		r.Plan.Targets[0].Commands.Add(1)
 		return r.send(ctx, server, session, socket, 0, frame, name, start)
+	}
+	command, ok := protocol.InspectLiveCommand(frame)
+	if !ok {
+		return server.CommandFailure(frame, name, 20, "unsupported command, authentication or invalid transaction metadata")
+	}
+	if command.Retryable && command.Session == nil {
+		return server.CommandFailure(frame, name, 9, "retryable command requires a session UUID")
+	}
+	if command.Retryable && socket.endRetryScan == nil {
+		socket.endRetryScan = r.Plan.ObserveSafety(routing.RetryableWrites)
+	}
+	if !again && r.Observe != nil {
+		r.Observe(name, frame)
 	}
 	if command.Transaction {
 		return r.transaction(ctx, server, session, socket, frame, name, start, command)
@@ -169,7 +203,7 @@ func (r *Routes) execute(ctx context.Context, server *protocol.Server, session *
 		i := r.Plan.Writer()
 		// Switchable listeners advertise the adapter address and the same
 		// translated batch limits even while the writer uses raw forwarding.
-		if r.Switchable && protocol.IsHandshake(name) {
+		if protocol.IsHandshake(name) {
 			return server.LiveHello(protocol.WithClient(ctx, r.Backends[i].Client), session, frame)
 		}
 		return r.send(ctx, server, session, socket, i, frame, name, start)
@@ -177,6 +211,7 @@ func (r *Routes) execute(ctx context.Context, server *protocol.Server, session *
 	switch name {
 	case "find", "aggregate", "count", "distinct", "getMore", "killCursors":
 		if cmd, ok := protocol.InspectCommand(frame); ok && cmd.Name == name {
+			cmd.Session = socket.accountID() + cmd.Session
 			switch {
 			case name == "killCursors" && cmd.SplitKills(frame, func(int64) bool { return true }):
 				return r.kill(ctx, server, session, socket, frame, cmd, start)
@@ -184,22 +219,23 @@ func (r *Routes) execute(ctx context.Context, server *protocol.Server, session *
 				id, _ := cmd.BSON.Lookup("getMore").Int64OK()
 				if routing.TargetID(id) {
 					session.SetContext(nil)
-					return server.WireResponse(name, start, r.parsedRead(ctx, int(uint64(id)>>40&255), cmd), false)
+					return server.WireResponse(name, start, r.parsedRead(ctx, r.cursorIndex(id), cmd, socket.login.account), false)
 				}
-				return r.send(ctx, server, session, socket, r.nativeOwner(id), frame, name, start)
+				return r.send(ctx, server, session, socket, r.nativeOwner(id, socket.accountID()), frame, name, start)
 			case cmd.CanServeRead():
 				i := r.Plan.ReadForClient(r.Auth == nil || socket.login.raw)
-				if r.Backends[i].Address != "" {
+				if len(r.Backends) == 1 || r.Backends[i].Address != "" {
 					return r.send(ctx, server, session, socket, i, frame, name, start)
 				}
 				session.SetContext(nil)
-				return server.WireResponse(name, start, r.parsedRead(ctx, i, cmd), false)
+				return server.WireResponse(name, start, r.parsedRead(ctx, i, cmd, socket.login.account), false)
 			}
 		}
 	}
 
 	i, err := r.Plan.Admit(ctx)
 	if err != nil {
+		socket.reselect = err == routing.ErrRetired
 		return protocol.Response{}
 	}
 	if r.Auth != nil && !r.Auth.Active(socket.login.account) {
@@ -207,10 +243,10 @@ func (r *Routes) execute(ctx context.Context, server *protocol.Server, session *
 		return denyLogin(server, session, socket, frame, name, 13)
 	}
 	var resp protocol.Response
-	if b := &r.Backends[i]; command.Retryable && b.Address == "" {
-		resp = server.ExecuteWithSession(protocol.WithClient(ctx, b.Client), session, frame, name, command.Session)
+	if b := r.Backends[i]; command.Retryable && b.Address == "" {
+		resp = b.executeParsed(ctx, server, session, socket, frame, name, command.Session)
 		if name == "bulkWrite" {
-			r.native.remember(resp.PrimaryReply(), i)
+			r.remember(resp.PrimaryReply(), i, socket.accountID())
 		}
 	} else {
 		resp = r.send(ctx, server, session, socket, i, frame, name, start)
@@ -222,11 +258,12 @@ func (r *Routes) execute(ctx context.Context, server *protocol.Server, session *
 // Transactions bypass every read, cursor and retry path. Even a find or
 // getMore is a writer command. A client may change sockets between statements.
 func (r *Routes) transaction(ctx context.Context, server *protocol.Server, session *protocol.Session, socket *routedSocket, frame []byte, name string, start time.Time, cmd protocol.LiveCommand) protocol.Response {
-	i, epoch, err := r.Plan.AdmitTransaction(ctx, cmd.Txn, cmd.First)
+	i, epoch, err := r.Plan.AdmitTransaction(ctx, cmd.Txn, cmd.First, socket.accountID())
 	if err == routing.ErrTransaction {
 		return server.CommandFailure(frame, name, 251, err.Error())
 	}
 	if err != nil {
+		socket.reselect = err == routing.ErrRetired
 		return protocol.Response{}
 	}
 	if r.Auth != nil && !r.Auth.Active(socket.login.account) {
@@ -237,12 +274,12 @@ func (r *Routes) transaction(ctx context.Context, server *protocol.Server, sessi
 	stop := context.AfterFunc(epoch, cancel)
 	session.SetContext(nil)
 	var resp protocol.Response
-	b := &r.Backends[i]
+	b := r.Backends[i]
 	if epoch.Err() == nil {
 		if b.Address != "" {
 			resp = r.send(call, server, session, socket, i, frame, name, start)
 		} else {
-			resp = server.ExecuteWithSession(protocol.WithClient(call, b.Client), session, frame, name, cmd.Session)
+			resp = b.executeParsed(call, server, session, socket, frame, name, cmd.Session)
 		}
 	}
 	stop()
@@ -288,16 +325,29 @@ func confirmedCommit(reply []byte) bool {
 	return true
 }
 
-func (r *Routes) send(ctx context.Context, server *protocol.Server, session *protocol.Session, socket *routedSocket, i int, frame []byte, name string, start time.Time) (resp protocol.Response) {
-	if r.Switchable {
-		switch name {
-		case "find", "aggregate", "listIndexes", "listCollections", "getMore", "bulkWrite":
-			defer func() { r.native.remember(resp.PrimaryReply(), i) }()
-		}
+func (b *Backend) executeParsed(ctx context.Context, server *protocol.Server, session *protocol.Session, socket *routedSocket, frame []byte, name string, id bson.Raw) protocol.Response {
+	client, err := b.applicationClient(ctx, socket.login.account)
+	if err != nil {
+		return server.CommandFailure(frame, name, 18, "target authentication failed")
 	}
-	b := &r.Backends[i]
+	ctx = protocol.WithClient(ctx, client)
+	if id != nil {
+		return server.ExecuteWithSession(ctx, session, frame, name, id)
+	}
+	return server.Execute(ctx, session, frame)
+}
+
+func (r *Routes) send(ctx context.Context, server *protocol.Server, session *protocol.Session, socket *routedSocket, i int, frame []byte, name string, start time.Time) (resp protocol.Response) {
+	if i < 0 {
+		return server.CommandFailure(frame, name, 43, "cursor owner is no longer available")
+	}
+	switch name {
+	case "find", "aggregate", "listIndexes", "listCollections", "getMore", "bulkWrite":
+		defer func() { r.remember(resp.PrimaryReply(), i, socket.accountID()) }()
+	}
+	b := r.Backends[i]
 	if b.Address == "" {
-		return server.Execute(protocol.WithClient(ctx, b.Client), session, frame)
+		return b.executeParsed(ctx, server, session, socket, frame, name, nil)
 	}
 	if r.Auth != nil && (!socket.login.raw || socket.conn == nil) {
 		if r.Plan.Writer() == i {
@@ -313,6 +363,7 @@ func (r *Routes) send(ctx context.Context, server *protocol.Server, session *pro
 
 func (socket *routedSocket) forward(ctx context.Context, server *protocol.Server, b *Backend, frame []byte, name string, start time.Time) protocol.Response {
 	if socket.conn == nil {
+		socket.upstream = b
 		dial, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
 		var err error
@@ -328,6 +379,10 @@ func (socket *routedSocket) forward(ctx context.Context, server *protocol.Server
 			}
 		} else {
 			socket.conn, err = (&net.Dialer{}).DialContext(dial, "tcp", b.Address)
+			if err == nil && b.Lifetime != nil {
+				conn := socket.conn
+				socket.stop = context.AfterFunc(b.Lifetime, func() { _ = conn.Close() })
+			}
 		}
 		if err != nil {
 			return protocol.Response{}
@@ -372,7 +427,7 @@ func (d *routedSocket) receive(ctx context.Context, server *protocol.Server, fra
 		more = binary.LittleEndian.Uint64(out[20:]) != 0
 	}
 	if b.ReplicaSet != nil && protocol.IsHandshake(name) {
-		out, more = protocol.ReplicaHello(out, b.ReplicaSet.name, b.Expose)
+		out, more = protocol.ReplicaHello(out, b.ReplicaSet.name, d.expose)
 	}
 	// Every streamed hello must keep advertising the adapter endpoint.
 	if more {

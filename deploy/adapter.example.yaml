@@ -8,19 +8,22 @@ targets:
   - name: upgraded
     mode: parse
     uri: 'REPLACE_WITH_ATLAS_SRV_URI'
+    # With auth-enabled, omit credentials to use the enrolled application
+    # account. Either setting below overrides the corresponding URI field.
+    # username: report_reader
+    # password: 'REPLACE_IN_PRIVATE_CONFIG'
     priority: 50
     # read-percent: 20   # Only after CDC catch-up, on a trusted network.
 write-target: legacy
 # One pause including drain. A forced reload can leave old writes in flight.
 switch-delay: 100ms
-# Match at least one SCRAM username, password, authSource and mechanism
-# on the adapter and every target. Protect the HTTP listener before enabling.
+# POST /reload is always available. It shares the /auth/users admin token.
+# Omit admin-token-file to generate .mongo-adapter/admin.token on first use.
+# admin-token-file: /etc/mongo-adapter/admin.token
+# Enable login to inherit the source account on parsed targets. Persist
+# the private account file and its sibling users.json.key together.
 # auth-enabled: true
 # auth-file: /var/lib/mongo-adapter/users.json
-# admin-token-file: /etc/mongo-adapter/accounts.token
-# The account API and reload API require separate private tokens.
-# Mount a private bearer token file before enabling POST /reload.
-# reload-token-file: /etc/mongo-adapter/reload.token
 listen: '0.0.0.0:27017'
 http-listen: '0.0.0.0:8080'
 plugins: status,tps

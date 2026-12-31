@@ -17,7 +17,7 @@ type SafetyError struct {
 }
 
 func (e *SafetyError) Error() string {
-	return "safety scan blocked reload (" + e.Check + "), " + e.remedy
+	return "safety scan blocked writer change (" + e.Check + "), " + e.remedy
 }
 
 var safetyChecks = [...]*SafetyError{
@@ -62,7 +62,7 @@ func (p *Plan) ObserveSafety(check SafetyCheck) func() {
 	}
 }
 
-func (p *Plan) RunSafetyScan(ctx context.Context) {
+func (p *admission) RunSafetyScan(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():

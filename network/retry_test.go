@@ -145,7 +145,7 @@ func isRetryRisk(err error) bool {
 // This proves pass-through of transaction commands and session fields. The
 // in-memory node acknowledges them without implementing database isolation.
 func TestTransactionFrames(t *testing.T) {
-	for _, path := range []string{"single", "split", "live-forward", "live-parse"} {
+	for _, path := range []string{"single", "single-parse", "live-forward", "live-parse"} {
 		t.Run(path, func(t *testing.T) {
 			events := make(chan string, 10)
 			node := newWireNode(t, 7, 1, "old", func(name string, d bson.Raw) bson.M {
@@ -161,13 +161,15 @@ func TestTransactionFrames(t *testing.T) {
 			var relay *testRelay
 			if path == "single" {
 				relay = startRoutedRelay(t, &Relay{Primary: node.addr})
+			} else if path == "single-parse" {
+				relay, _, _ = liveAdapter(t, "parse", node)
 			} else {
 				reader := newReadNode(t, 25, 2, nil)
 				mode := "forward"
 				if path == "live-parse" {
 					mode = "parse"
 				}
-				r, p, s := testAdapterRoutes(t, mode, path != "split", node, reader)
+				r, p, s := liveAdapter(t, mode, node, reader)
 				relay = r
 				s.Routes[0].Effective, s.Routes[1].Effective = 0, 100
 				if err := p.Reload(t.Context(), s, nil); err != nil {

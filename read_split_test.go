@@ -10,7 +10,6 @@ import (
 	"testing"
 
 	"finishy1995/mongo-adapter/mirror"
-	"finishy1995/mongo-adapter/plugins"
 )
 
 func TestReadSplitConfig(t *testing.T) {
@@ -51,17 +50,11 @@ func TestReadSplitConfig(t *testing.T) {
 }
 
 func TestCompatibilityHTTP(t *testing.T) {
-	a := statusAPI{metrics: &plugins.Metrics{}}
 	req := httptest.NewRequest(http.MethodGet, "/compatibility", nil)
 	w := httptest.NewRecorder()
-	a.ServeHTTP(w, req)
-	if w.Code != 404 {
-		t.Fatal(w.Code)
-	}
 	o := mirror.NewObserver()
 	o.Close()
-	a.live = &liveRoutes{observer: o}
-	w = httptest.NewRecorder()
+	a := &liveRoutes{observer: o}
 	a.ServeHTTP(w, req)
 	if w.Code != 200 || !bytes.Contains(w.Body.Bytes(), []byte(`[]`)) || w.Header().Get("Cache-Control") != "no-store" {
 		t.Fatal(w)

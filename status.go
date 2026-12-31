@@ -6,33 +6,15 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
-	"net"
 	"net/http"
-	"sync"
-	"sync/atomic"
 	"time"
 
 	"finishy1995/mongo-adapter/auth"
 	"finishy1995/mongo-adapter/library/log"
-	"finishy1995/mongo-adapter/network"
 	"finishy1995/mongo-adapter/plugins"
-	"finishy1995/mongo-adapter/protocol"
 	"finishy1995/mongo-adapter/routing"
-
-	"go.mongodb.org/mongo-driver/mongo"
-	"go.mongodb.org/mongo-driver/mongo/options"
 )
-
-type statusAPI struct {
-	started   time.Time
-	metrics   *plugins.Metrics
-	targets   []targetConfig
-	live      *liveRoutes
-	primaryOK atomic.Bool
-	stopping  <-chan struct{}
-}
 
 type targetStatus struct {
 	targetConfig
@@ -59,17 +41,32 @@ type status struct {
 	Routing     *routing.Status `json:"routing,omitempty"`
 }
 
-func (a *statusAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+func (l *liveRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	if r.URL.Path == "/auth/users" && a.live != nil && a.live.adminToken != "" && a.live.router.Auth != nil {
-		a.manageUser(w, r)
+	if r.URL.Path == "/reload" || r.URL.Path == "/auth/users" {
+		s := l.current()
+		if !authorized(w, r, s.adminToken) {
+			return
+		}
+		if !l.update.TryLock() {
+			http.Error(w, "administration update already in progress", http.StatusConflict)
+			return
+		}
+		defer l.update.Unlock()
+		if s != l.current() || l.ctx.Err() != nil {
+			http.Error(w, "configuration changed, retry", http.StatusConflict)
+			return
+		}
+		if r.URL.Path == "/reload" {
+			l.reloadHTTP(w, r)
+		} else if s.router.Auth != nil {
+			l.manageUser(w, r, s)
+		} else {
+			http.Error(w, "application login is disabled", http.StatusConflict)
+		}
 		return
 	}
-	if r.URL.Path == "/reload" && a.live != nil && a.live.token != "" {
-		a.reload(w, r)
-		return
-	}
-	if r.URL.Path != "/health" && r.URL.Path != "/status" && !(r.URL.Path == "/compatibility" && a.live != nil) {
+	if r.URL.Path != "/health" && r.URL.Path != "/status" && r.URL.Path != "/compatibility" {
 		http.NotFound(w, r)
 		return
 	}
@@ -80,45 +77,31 @@ func (a *statusAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	if r.URL.Path == "/compatibility" {
-		_ = json.NewEncoder(w).Encode(a.live.observer.Findings())
+		_ = json.NewEncoder(w).Encode(l.observer.Findings())
 		return
 	}
-	s := status{Uptime: int64(time.Since(a.started).Seconds())}
-	s.Mode, s.PrimaryOK = "translation", a.primaryOK.Load()
-	if a.live != nil {
-		s.AuthEnabled = a.live.router.Auth != nil
-		p := a.live.router.Plan
-		st := p.Status()
-		s.Mode, s.Writer, s.Routing = "routing", st.Writer, &st
-		if len(st.Routes) == 1 {
-			s.Mode = "translation"
-			if st.Routes[0].Mode == modeForward {
-				s.Mode = "forward"
-			}
-		}
-		for _, t := range st.Routes {
-			backend := p.Targets[p.Index(t.Name)]
-			ok := !backend.Unavailable.Load()
-			if t.Name == st.Writer {
-				s.PrimaryOK = ok
-			}
-			s.Targets = append(s.Targets, targetStatus{targetConfig: t, Primary: t.Name == st.Writer, OK: ok,
-				Reads: backend.Reads.Load(), Commands: backend.Commands.Load(), Fallbacks: backend.Fallbacks.Load()})
-		}
-	} else if len(a.targets) > 0 {
-		t := a.targets[0]
-		if t.Mode == modeForward {
+	s := status{Uptime: int64(time.Since(l.started).Seconds())}
+	active := l.current()
+	s.AuthEnabled = active.router.Auth != nil
+	p := active.router.Plan
+	st := p.Status()
+	s.Mode, s.Writer, s.Routing = "routing", st.Writer, &st
+	if len(st.Routes) == 1 {
+		s.Mode = "translation"
+		if st.Routes[0].Mode == modeForward {
 			s.Mode = "forward"
 		}
-		s.Writer = t.Name
-		s.Targets = append(s.Targets, targetStatus{targetConfig: t, Primary: true, OK: s.PrimaryOK})
 	}
-	s.Healthy = s.PrimaryOK
-	select {
-	case <-a.stopping:
-		s.Healthy = false
-	default:
+	for _, t := range st.Routes {
+		backend := p.Targets[p.Index(t.Name)]
+		ok := !backend.Unavailable.Load()
+		if t.Name == st.Writer {
+			s.PrimaryOK = ok
+		}
+		s.Targets = append(s.Targets, targetStatus{targetConfig: t, Primary: t.Name == st.Writer, OK: ok,
+			Reads: backend.Reads.Load(), Commands: backend.Commands.Load(), Fallbacks: backend.Fallbacks.Load()})
 	}
+	s.Healthy = s.PrimaryOK && l.ctx.Err() == nil
 	if r.URL.Path == "/health" {
 		if !s.Healthy {
 			w.WriteHeader(http.StatusServiceUnavailable)
@@ -126,7 +109,7 @@ func (a *statusAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(s.health)
 		return
 	}
-	s.Traffic = a.metrics.Snapshot()
+	s.Traffic = l.metrics.Snapshot()
 	_ = json.NewEncoder(w).Encode(s)
 }
 
@@ -140,10 +123,7 @@ func authorized(w http.ResponseWriter, r *http.Request, token string) bool {
 	return true
 }
 
-func (a *statusAPI) manageUser(w http.ResponseWriter, r *http.Request) {
-	if !authorized(w, r, a.live.adminToken) {
-		return
-	}
+func (l *liveRoutes) manageUser(w http.ResponseWriter, r *http.Request, s *routeSet) {
 	if r.Method != http.MethodPut && r.Method != http.MethodPost && r.Method != http.MethodDelete {
 		w.Header().Set("Allow", "PUT, POST, DELETE")
 		w.WriteHeader(http.StatusMethodNotAllowed)
@@ -173,18 +153,16 @@ func (a *statusAPI) manageUser(w http.ResponseWriter, r *http.Request) {
 		fail(http.StatusBadRequest, "invalid account request")
 		return
 	}
-	if !a.live.accountUpdate.CompareAndSwap(false, true) {
-		fail(http.StatusConflict, "account update already in progress")
-		return
-	}
-	defer a.live.accountUpdate.Store(false)
 	if r.Method == http.MethodDelete {
-		err = a.live.router.Auth.Delete(input.Principal)
+		err = s.router.Auth.Delete(input.Principal)
 	} else {
-		err = a.live.router.SetUser(r.Context(), input.Principal, input.Password)
+		err = s.router.SetUser(r.Context(), input.Principal, input.Password)
 	}
 	switch err {
 	case nil:
+		for _, b := range s.router.Backends {
+			b.CloseAccounts(false)
+		}
 		_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
 	case auth.ErrInvalid:
 		fail(http.StatusBadRequest, "invalid account request")
@@ -195,13 +173,10 @@ func (a *statusAPI) manageUser(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (a *statusAPI) reload(w http.ResponseWriter, r *http.Request) {
+func (l *liveRoutes) reloadHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", "POST")
 		w.WriteHeader(http.StatusMethodNotAllowed)
-		return
-	}
-	if !authorized(w, r, a.live.token) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -216,7 +191,7 @@ func (a *statusAPI) reload(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]string{"error": "expected only force=true or force=false"})
 		return
 	}
-	if err := a.live.reload(r.Context(), force); err != nil {
+	if err := l.reload(r.Context(), force); err != nil {
 		code := http.StatusBadRequest
 		switch err {
 		case routing.ErrConflict:
@@ -235,7 +210,7 @@ func (a *statusAPI) reload(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(body)
 		return
 	}
-	st := a.live.router.Plan.Status()
+	st := l.current().router.Plan.Status()
 	log.Infof("Routing generation %d active, writer %s, force=%t", st.Generation, st.Writer, force)
 	_ = json.NewEncoder(w).Encode(struct {
 		routing.Status
@@ -263,49 +238,4 @@ func probe(ctx context.Context, ready <-chan struct{}, ping func(context.Context
 		case <-ticker.C:
 		}
 	}
-}
-
-func startHTTP(parent context.Context, cfg config, live *liveRoutes, rs *network.ReplicaSet, ready <-chan struct{}) (func(), error) {
-	ln, err := net.Listen("tcp", cfg.httpListen)
-	if err != nil {
-		return nil, fmt.Errorf("bind -http-listen: %w", err)
-	}
-	a := &statusAPI{
-		started: time.Now(), metrics: cfg.metrics, stopping: parent.Done(),
-		targets: cfg.targets, live: live,
-	}
-	primaryPing := protocol.Ping
-	var primary *mongo.Client
-	if rs != nil {
-		primaryPing = rs.Ping
-	} else if live == nil && cfg.primary != "" {
-		// The raw relay has no shared driver pool. Use a direct, ping-only
-		// client for monitoring without involving any application socket.
-		primary, err = mongo.Connect(parent, options.Client().SetHosts([]string{cfg.primary}).SetDirect(true))
-		if err != nil {
-			_ = ln.Close()
-			return nil, errors.New("cannot initialize primary health check")
-		}
-		primaryPing = func(ctx context.Context) error { return primary.Ping(ctx, nil) }
-	}
-	ctx, cancel := context.WithCancel(parent)
-	var workers sync.WaitGroup
-	if live == nil {
-		workers.Go(func() { probe(ctx, ready, primaryPing, a.primaryOK.Store) })
-	}
-	server := &http.Server{Handler: a, ReadHeaderTimeout: 3 * time.Second, WriteTimeout: time.Hour + time.Minute, BaseContext: func(net.Listener) context.Context { return ctx }, IdleTimeout: 30 * time.Second}
-	log.Infof("Adapter HTTP health and status listening on %s", ln.Addr())
-	workers.Go(func() {
-		if err := server.Serve(ln); !errors.Is(err, http.ErrServerClosed) {
-			log.Errorf("HTTP server stopped: %v", err)
-		}
-	})
-	return func() {
-		cancel()
-		_ = server.Close()
-		workers.Wait()
-		if primary != nil {
-			_ = primary.Disconnect(context.Background())
-		}
-	}, nil
 }

@@ -20,12 +20,8 @@ import (
 
 func liveAdapter(t *testing.T, mode string, nodes ...*readNode) (*testRelay, *routing.Plan, routing.Selection) {
 	t.Helper()
-	return testAdapterRoutes(t, mode, true, nodes...)
-}
-
-func testAdapterRoutes(t *testing.T, mode string, switchable bool, nodes ...*readNode) (*testRelay, *routing.Plan, routing.Selection) {
 	t.Helper()
-	r := &Routes{Timeout: 3 * time.Second, Switchable: switchable, Backends: make([]Backend, len(nodes))}
+	r := &Routes{Timeout: 3 * time.Second, Native: &NativeCursors{}, Backends: make([]*Backend, len(nodes))}
 	s := routing.Selection{Writer: "a"}
 	var targets []*routing.Target
 	for i, node := range nodes {
@@ -40,7 +36,7 @@ func testAdapterRoutes(t *testing.T, mode string, switchable bool, nodes ...*rea
 			defer cancel()
 			_ = client.Disconnect(ctx)
 		})
-		r.Backends[i].Client = client
+		r.Backends[i] = &Backend{ID: uint64(i + 1), Client: client}
 		spec := routing.Route{Name: name, Mode: "parse"}
 		if i == 0 {
 			spec.Mode, spec.Effective = mode, 100
@@ -56,9 +52,7 @@ func testAdapterRoutes(t *testing.T, mode string, switchable bool, nodes ...*rea
 		t.Fatal(err)
 	}
 	r.Plan = p
-	if switchable {
-		go p.RunSafetyScan(t.Context())
-	}
+	go p.RunSafetyScan(t.Context())
 	return &testRelay{addr: startLoopbackServer(t, &Server{Routes: r})}, p, s
 }
 

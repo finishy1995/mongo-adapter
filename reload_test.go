@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"finishy1995/mongo-adapter/network"
-	"finishy1995/mongo-adapter/plugins"
 	"finishy1995/mongo-adapter/protocol"
 	"finishy1995/mongo-adapter/routing"
 
@@ -25,14 +24,20 @@ import (
 )
 
 func TestReloadHTTP(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "adapter.yaml")
-	text := `http-listen: 127.0.0.1:0
-reload-token-file: token
+	dir := t.TempDir()
+	path, secret := filepath.Join(dir, "adapter.yaml"), filepath.Join(dir, "admin")
+	const token = "test-only-bearer-token"
+	if err := os.WriteFile(secret, []byte(token), 0600); err != nil {
+		t.Fatal(err)
+	}
+	text := fmt.Sprintf(`http-listen: 127.0.0.1:0
+admin-token-file: %q
+listen: 127.0.0.1:0
 targets:
-  - {name: old, mode: forward, uri: 'mongodb://legacy', priority: 90}
-  - {name: new, mode: parse, uri: 'mongodb://user:secret@new', priority: 10}
-  - {name: other, mode: parse, uri: 'mongodb://other'}
-`
+  - {name: old, mode: forward, uri: %q, priority: 90}
+  - {name: new, mode: parse, uri: %q, priority: 10}
+  - {name: other, mode: parse, uri: %q}
+`, secret, probeOnlyNode(t), probeOnlyNode(t), probeOnlyNode(t))
 	write := func(s string) {
 		t.Helper()
 		if err := os.WriteFile(path, []byte(s), 0600); err != nil {
@@ -45,20 +50,25 @@ targets:
 		t.Fatal(err)
 	}
 	canWrite := func(context.Context) error { return nil }
-	targets := []*routing.Target{{Name: "old", Writable: canWrite}, {Name: "new", Writable: canWrite}, {Name: "other", Writable: canWrite}}
-	p, err := routing.New(targets, cfg.selection())
+	l, err := openRoutes(t.Context(), cfg, make(chan struct{}))
 	if err != nil {
 		t.Fatal(err)
 	}
-	l := &liveRoutes{cfg: cfg, router: network.Routes{Plan: p}}
-	a := &statusAPI{metrics: &plugins.Metrics{}, live: l}
+	defer l.close()
+	p := l.current().router.Plan
+	targets := p.Targets
+	for _, target := range targets {
+		target.Unavailable.Store(false)
+		target.Writable = canWrite
+	}
 	check := "retryable_writes"
 	request := func(method, token, path string, want int) {
 		t.Helper()
 		req := httptest.NewRequest(method, path, nil)
 		req.Header.Set("Authorization", "Bearer "+token)
 		w := httptest.NewRecorder()
-		a.ServeHTTP(w, req)
+		l.ServeHTTP(w, req)
+		p = l.current().router.Plan
 		if w.Code != want || strings.Contains(w.Body.String(), "secret") || strings.Contains(w.Body.String(), "mongodb://") {
 			t.Fatal(w.Code, w.Body.String())
 		}
@@ -79,9 +89,7 @@ targets:
 		t.Helper()
 		request(method, token, "/reload", want)
 	}
-	const token = "test-only-bearer-token"
-	call("POST", token, 404)
-	l.token = token
+	call("POST", "", 401)
 	call("GET", token, 405)
 	call("POST", "incorrect", 401)
 	call("POST", "", 401)
@@ -91,8 +99,8 @@ targets:
 	for _, bad := range []string{
 		text + "switch-delay: -1s\n",
 		text + "write-target: unknown\n", text + "listen: localhost:1234\n",
-		strings.Replace(text, "secret", "secret2", 1), strings.Replace(text, "name: new", "name: old", 1),
-		strings.Replace(text, "name: other", "name: different", 1), text + "unknown: secret\n",
+		strings.Replace(text, "name: new", "name: old", 1),
+		text + "unknown: secret\n",
 	} {
 		write(bad)
 		call("POST", token, 400)
@@ -122,8 +130,7 @@ targets:
 		t.Fatal(st)
 	}
 	check = "retryable_writes"
-	// No scanner goroutine in this fixture. Pending notifications must be
-	// visible to normal reloads and must never stall an explicit override.
+	// Pending notifications must not stall an explicit override.
 	release := p.ObserveSafety(routing.RetryableWrites)
 	const forced = "/reload?force=true"
 	call("POST", token, 409)
@@ -141,23 +148,22 @@ targets:
 	targets[1].Writable = canWrite
 	request("POST", token, forced, 200)
 	p.Done(true)
+	write(text + "switch-delay: 0ms\n")
 	call("POST", token, 409) // force is per request and never clears observations.
 	release()
 	if st := p.Status(); st.Writer != "new" || st.Delay != 0 || st.Generation != 3 || p.Read() != 1 {
 		t.Fatal(st)
 	}
-	write(text) // even a priority-based attempt to go back to forward is rejected
-	call("POST", token, 400)
-	request("POST", token, forced, 400)
-	if p.Writer() != 1 {
-		t.Fatal("promoted forward")
+	call("POST", token, 200)
+	if p.Writer() != 0 {
+		t.Fatal("forward writer did not resume")
 	}
 	write(strings.Replace(text, "name: other, mode: parse", "name: other, priority: 100, mode: parse", 1) + "switch-delay: 1ms\n")
 	call("POST", token, 200)
-	if st := p.Status(); p.Writer() != 2 || st.Delay != time.Millisecond || st.Routes[0].Name != "other" {
+	if st := p.Status(); p.Writer() != 0 || st.Delay != time.Millisecond || st.Routes[0].Name != "other" {
 		t.Fatal(st)
 	}
-	if s := getStatus(t, a, "/status", 200); s["writer"] != "other" {
+	if s := getStatus(t, l, "/status", 200); s["writer"] != "other" {
 		t.Fatal(s)
 	}
 }
@@ -180,11 +186,22 @@ func TestWriterProbe(t *testing.T) {
 // only. A switch must never test writability by sending a business mutation.
 func probeOnlyNode(t *testing.T) string {
 	t.Helper()
+	return testWireNode(t, nil)
+}
+
+func testWireNode(t *testing.T, reply func(string, bson.Raw) bson.M) string {
+	t.Helper()
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	hello, _ := bson.Marshal(bson.M{"ok": 1, "ismaster": true, "isWritablePrimary": true, "minWireVersion": 0, "maxWireVersion": 25, "maxBsonObjectSize": 16 << 20, "maxMessageSizeBytes": 48_000_000, "maxWriteBatchSize": 100_000})
+	helloDoc := bson.M{"ok": 1, "ismaster": true, "isWritablePrimary": true, "minWireVersion": 0, "maxWireVersion": 25, "maxBsonObjectSize": 16 << 20, "maxMessageSizeBytes": 48_000_000, "maxWriteBatchSize": 100_000}
+	if reply != nil {
+		helloDoc["logicalSessionTimeoutMinutes"] = 30
+		helloDoc["setName"] = "rs"
+		helloDoc["hosts"] = bson.A{ln.Addr().String()}
+	}
+	hello, _ := bson.Marshal(helloDoc)
 	ok, _ := bson.Marshal(bson.M{"ok": 1})
 	var workers sync.WaitGroup
 	workers.Go(func() {
@@ -217,8 +234,11 @@ func probeOnlyNode(t *testing.T) string {
 					if protocol.IsHandshake(name) {
 						doc = hello
 					} else if name != "ping" && name != "endSessions" {
-						t.Errorf("unexpected probe %q", name)
-						return
+						if reply == nil {
+							t.Errorf("unexpected probe %q", name)
+							return
+						}
+						doc, _ = bson.Marshal(reply(name, protocol.ReplyDocument(frame, false)))
 					}
 					cmd := protocol.RoutedCommand{ID: int32(binary.LittleEndian.Uint32(h[4:])), Op: int32(binary.LittleEndian.Uint32(h[12:]))}
 					if _, err := c.Write(cmd.ReadReply(doc, 0)); err != nil {
@@ -238,7 +258,7 @@ func TestReloadWithLivePools(t *testing.T) {
 	const token = "private-test-token"
 	data := fmt.Sprintf(`listen: 127.0.0.1:0
 http-listen: 127.0.0.1:0
-reload-token-file: %q
+admin-token-file: %q
 switch-delay: 0s
 targets:
   - {name: old, mode: forward, uri: %q}
@@ -268,16 +288,15 @@ targets:
 	}
 	defer live.close()
 	close(ready)
-	a := &statusAPI{live: live, metrics: &plugins.Metrics{}}
 	save(path, data+"write-target: new\n")
 	req := httptest.NewRequest("POST", "/reload", nil)
 	req.Header.Set("Authorization", "Bearer "+token)
 	w := httptest.NewRecorder()
-	a.ServeHTTP(w, req)
-	if w.Code != 200 || live.router.Plan.Writer() != 1 || !live.router.Switchable {
+	live.ServeHTTP(w, req)
+	if w.Code != 200 || live.current().router.Plan.Writer() != 1 {
 		t.Fatal(w.Code, w.Body.String())
 	}
-	if s := getStatus(t, a, "/health", 200); s["writer"] != "new" {
+	if s := getStatus(t, live, "/health", 200); s["writer"] != "new" {
 		t.Fatal(s)
 	}
 }

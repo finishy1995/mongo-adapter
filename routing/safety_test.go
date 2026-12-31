@@ -98,8 +98,12 @@ func TestForcedReloadHonorsCDCAndIgnoresUnconfirmed(t *testing.T) {
 		if err := <-done; err != nil || p.Writer() != 1 || p.Status().Unconfirmed != 1 {
 			t.Fatal(err)
 		}
+		if err := p.Reload(ctx, next, nil); err != nil || !p.Status().SafetyScan.Blocked {
+			t.Fatal("ordinary reload was vetoed or dropped observations", err)
+		}
+		next.Writer = "a"
 		if err := p.Reload(ctx, next, nil); err != safetyChecks[RetryableWrites] {
-			t.Fatal("override leaked to next request", err)
+			t.Fatal("override leaked to next switch", err)
 		}
 	})
 }

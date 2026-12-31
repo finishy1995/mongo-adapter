@@ -67,7 +67,7 @@ func TestSingleTargetLoginURI(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			router := &Routes{Plan: plan, Auth: store, Backends: []Backend{{Client: backend}}}
+			router := &Routes{Plan: plan, Auth: store, Backends: []*Backend{{Client: backend}}}
 			if mode == "forward" {
 				router.Backends[0].Address = node.addr
 			}
@@ -263,8 +263,8 @@ func TestAuthenticatedCutover(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	router := &Routes{Auth: store, Plan: plan, Switchable: true, Timeout: 2 * time.Second, Backends: []Backend{
-		{Client: rs.ControlClient(), Address: a.addr, ReplicaSet: rs, Expose: "proxy:27017"}, {Client: target},
+	router := &Routes{Auth: store, Plan: plan, Expose: "proxy:27017", Timeout: 2 * time.Second, Backends: []*Backend{
+		{Client: rs.ControlClient(), Address: a.addr, ReplicaSet: rs}, {Client: target},
 	}}
 	principal := auth.Principal{Username: "app", Database: "admin"}
 	if err := router.SetUser(ctx, principal, proofPassword); err != nil {
@@ -384,14 +384,14 @@ func TestRevokeHeldWrite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := &Routes{Plan: p, Auth: store, Switchable: true}
+	r := &Routes{Plan: p, Auth: store}
 	for _, node := range []*readNode{a, b} {
 		c, err := mongo.Connect(t.Context(), options.Client().SetHosts([]string{node.addr}).SetDirect(true))
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer c.Disconnect(t.Context())
-		r.Backends = append(r.Backends, Backend{Client: c})
+		r.Backends = append(r.Backends, &Backend{Client: c})
 	}
 	user := auth.Principal{Username: "app", Database: "admin"}
 	if err := r.SetUser(t.Context(), user, proofPassword); err != nil {
@@ -417,5 +417,188 @@ func TestRevokeHeldWrite(t *testing.T) {
 	}
 	if d := splitReply(t, conn, 88); d.Lookup("code").Int32() != 13 || a.calls.Load()+b.calls.Load() != 0 || p.Status().InFlight != 0 {
 		t.Fatal("force bypassed revocation")
+	}
+}
+
+// Each mock server uses its own SCRAM salt. connectionStatus exposes the
+// authenticated upstream user, so an anonymous or shared-pool fallback fails.
+func TestInheritedTargetCredentials(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "users.json")
+	store, err := auth.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	users := []auth.Principal{{Username: "app", Database: "shop"}, {Username: "other", Database: "shop"}}
+	for _, user := range users {
+		if err := store.Set(user, proofPassword, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store, err = auth.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writer := newProofNode(t, "writer", 11, auth.SHA256)
+	reader := newProofNode(t, "reader", 22, auth.SHA1)
+	routes := []routing.Route{
+		{Name: "one", Mode: "parse", URI: "mongodb://" + writer.addr + "/?directConnection=true"},
+		{Name: "two", Mode: "parse", URI: "mongodb://" + reader.addr + "/?directConnection=true&authMechanism=SCRAM-SHA-1", Effective: 100},
+	}
+	plan, err := routing.New([]*routing.Target{{Name: "one"}, {Name: "two"}}, routing.Selection{Writer: "one", Routes: routes})
+	if err != nil {
+		t.Fatal(err)
+	}
+	router := &Routes{Plan: plan, Auth: store, Timeout: 3 * time.Second}
+	for _, spec := range routes {
+		b := &Backend{}
+		if err := b.ConnectParsed(ctx, spec, store); err != nil {
+			t.Fatal(err)
+		}
+		defer b.Client.Disconnect(ctx)
+		defer b.CloseAccounts(true)
+		router.Backends = append(router.Backends, b)
+	}
+	relay := &testRelay{addr: startLoopbackServer(t, &Server{Routes: router})}
+	login := func(user auth.Principal) net.Conn {
+		c := splitSocket(t, relay)
+		if d := askSplit(t, c, beginLogin(t, c, user, proofPassword)); !d.Lookup("done").Boolean() {
+			t.Fatal(d)
+		}
+		return c
+	}
+	one, two := login(users[0]), login(users[1])
+	for i, c := range []net.Conn{one, two, one} {
+		got, ok := protocol.AuthenticatedUser(askSplit(t, c, splitQuery(t, 2, "connectionStatus")))
+		if !ok || got != users[i%2] {
+			t.Fatal("mixed writer identities", got)
+		}
+		if d := askSplit(t, c, splitQuery(t, 3, "count")); d.Lookup("n").Int32() != 22 {
+			t.Fatal("reader missed login", d)
+		}
+	}
+	if writer.logins.Load() != 2 || reader.logins.Load() != 2 {
+		t.Fatal("per-user pools were not reused")
+	}
+	if d := askSplit(t, one, txnFrame(t, 4, "find", 1, true)); d.Lookup("n").Int32() != 11 {
+		t.Fatal(d)
+	}
+	if d := askSplit(t, two, txnFrame(t, 5, "commitTransaction", 1, false)); d.Lookup("code").Int32() != 251 {
+		t.Fatal("another account completed a transaction", d)
+	}
+	if d := askSplit(t, login(users[0]), txnFrame(t, 6, "commitTransaction", 1, false)); d.Lookup("n").Int32() != 11 {
+		t.Fatal("cross-socket transaction lost", d)
+	}
+	if err := store.Set(users[0], "changed", ""); err != nil {
+		t.Fatal(err)
+	}
+	for _, b := range router.Backends {
+		b.CloseAccounts(false)
+		b.accounts.mu.Lock()
+		n := len(b.accounts.clients)
+		b.accounts.mu.Unlock()
+		if n != 1 {
+			t.Fatal("wrong number of surviving pools", n)
+		}
+	}
+	if d := askSplit(t, one, splitQuery(t, 7, "insert")); d.Lookup("code").Int32() != 13 {
+		t.Fatal("revoked session survived")
+	}
+}
+
+func TestTargetCredentialPriority(t *testing.T) {
+	ctx := t.Context()
+	store, err := auth.Open(filepath.Join(t.TempDir(), "users.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := auth.Principal{Username: "app", Database: "shop"}
+	if err := store.Set(p, "different-source-password", ""); err != nil {
+		t.Fatal(err)
+	}
+	n := newProofNode(t, "test", 11, auth.SHA256)
+	for _, tc := range []struct {
+		spec routing.Route
+		want auth.Principal
+	}{
+		{routing.Route{URI: "mongodb://other:" + proofPassword + "@" + n.addr + "/?directConnection=true&authSource=reports"}, auth.Principal{Username: "other", Database: "reports"}},
+		{routing.Route{URI: "mongodb://app:wrong@" + n.addr + "/db?directConnection=true", Username: "other", Password: proofPassword}, auth.Principal{Username: "other", Database: "db"}},
+		{routing.Route{URI: "mongodb://" + n.addr + "/?directConnection=true&authSource=custom", Password: proofPassword}, auth.Principal{Username: "app", Database: "custom"}},
+	} {
+		b := &Backend{}
+		if err := b.ConnectParsed(ctx, tc.spec, store); err != nil {
+			t.Fatal(err)
+		}
+		defer b.Client.Disconnect(ctx)
+		defer b.CloseAccounts(true)
+		client, err := b.applicationClient(ctx, store.Lookup(p))
+		if err != nil {
+			t.Fatal(err)
+		}
+		doc, err := client.Database("admin").RunCommand(ctx, bson.D{{Key: "connectionStatus", Value: 1}}).Raw()
+		got, ok := protocol.AuthenticatedUser(doc)
+		if err != nil || !ok || got != tc.want {
+			t.Fatal("target credential precedence", got, err)
+		}
+	}
+}
+
+func TestInheritedCutover(t *testing.T) {
+	ctx := t.Context()
+	store, err := auth.Open(filepath.Join(t.TempDir(), "users.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	forward := newProofNode(t, "legacy", 11, auth.SHA256)
+	parsed := newProofNode(t, "current", 22, auth.SHA256)
+	raw, err := mongo.Connect(ctx, options.Client().SetHosts([]string{forward.addr}).SetDirect(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Disconnect(ctx)
+	s := routing.Selection{Writer: "parsed", Routes: []routing.Route{
+		{Name: "raw", Mode: "forward"},
+		{Name: "parsed", Mode: "parse", URI: "mongodb://" + parsed.addr + "/?directConnection=true", Effective: 100},
+	}}
+	b := &Backend{}
+	if err := b.ConnectParsed(ctx, s.Routes[1], store); err != nil {
+		t.Fatal(err)
+	}
+	defer b.Client.Disconnect(ctx)
+	defer b.CloseAccounts(true)
+	writable := func(context.Context) error { return nil }
+	p, err := routing.New([]*routing.Target{{Name: "raw", Writable: writable}, {Name: "parsed", Writable: writable}}, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	router := &Routes{Plan: p, Auth: store, Timeout: time.Second, Backends: []*Backend{{Address: forward.addr, Client: raw}, b}}
+	user := auth.Principal{Username: "app", Database: "shop"}
+	if err := router.SetUser(ctx, user, proofPassword); err != nil {
+		t.Fatal(err)
+	}
+	relay := &testRelay{addr: startLoopbackServer(t, &Server{Routes: router})}
+	if err := p.Reload(ctx, changeWriter(s, 0), nil); err != nil {
+		t.Fatal(err)
+	}
+	conn := splitSocket(t, relay)
+	if d := askSplit(t, conn, beginLogin(t, conn, user, proofPassword)); !d.Lookup("done").Boolean() {
+		t.Fatal(d)
+	}
+	if d := askSplit(t, conn, splitQuery(t, 80, "insert")); d.Lookup("n").Int32() != 11 {
+		t.Fatal(d)
+	}
+	// The enrolled credential authenticates the socket on the parsed
+	// deployment, which has an independent SCRAM salt.
+	if err := p.Reload(ctx, s, nil); err != nil {
+		t.Fatal(err)
+	}
+	if d := askSplit(t, conn, splitQuery(t, 81, "insert")); d.Lookup("n").Int32() != 22 {
+		t.Fatal(d)
+	}
+	if got, ok := protocol.AuthenticatedUser(askSplit(t, conn, splitQuery(t, 82, "connectionStatus"))); !ok || got != user {
+		t.Fatal(got)
+	}
+	if parsed.logins.Load() != 1 || forward.operations.Load() != 1 || parsed.operations.Load() != 1 {
+		t.Fatal("login reuse or dispatch failed")
 	}
 }

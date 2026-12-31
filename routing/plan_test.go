@@ -234,25 +234,25 @@ func TestReadOnlyReloadAndInvalidPlans(t *testing.T) {
 	}
 }
 
-func TestForwardCanOnlyBeTheInitialWriter(t *testing.T) {
+func TestForwardPromotionProbesWriter(t *testing.T) {
 	p, next := two(t)
 	first := p.Status().Selection
 	next.Delay = 0
 	if err := p.Reload(t.Context(), next, nil); err != nil {
 		t.Fatal(err)
 	}
-	p.Targets[0].Writable = func(context.Context) error {
-		t.Fatal("forward must be refused before probing")
-		return nil
+	if err := p.Reload(t.Context(), first, nil); err != ErrUnavailable {
+		t.Fatal(err)
 	}
-	if err := p.Reload(t.Context(), first, nil); err != ErrForward {
+	p.Targets[0].Writable = func(context.Context) error { return nil }
+	if err := p.Reload(t.Context(), first, nil); err != nil {
 		t.Fatal(err)
 	}
 	first.Routes[0].Mode = "parse"
 	if err := p.Reload(t.Context(), first, nil); err != ErrIdentity {
 		t.Fatal(err)
 	}
-	if st := p.Status(); st.Writer != "b" || st.Generation != 2 || st.SwitchingTo != "" {
+	if st := p.Status(); st.Writer != "a" || st.Generation != 3 || st.SwitchingTo != "" {
 		t.Fatal(st)
 	}
 }

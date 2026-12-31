@@ -19,11 +19,17 @@ type transactions struct {
 	epoch    uint64
 	ctx      context.Context
 	cancel   context.CancelFunc
-	sessions map[[16]byte]*list.Element
+	sessions map[sessionKey]*list.Element
 	recent   list.List
 }
 
+type sessionKey struct {
+	uuid    [16]byte
+	account string
+}
+
 type transaction struct {
+	key   sessionKey
 	id    protocol.TransactionID
 	epoch uint64
 }
@@ -37,27 +43,28 @@ func (t *transactions) interrupt() context.CancelFunc {
 	return cancel
 }
 
-func (t *transactions) accept(id protocol.TransactionID, first bool) bool {
-	e := t.sessions[id.Session]
+func (t *transactions) accept(id protocol.TransactionID, first bool, account string) bool {
+	key := sessionKey{id.Session, account}
+	e := t.sessions[key]
 	if e != nil {
 		last := e.Value.(transaction)
 		if first && id.Number <= last.id.Number || !first && (last.id != id || last.epoch != t.epoch) {
 			return false
 		}
 		t.recent.MoveToFront(e)
-		e.Value = transaction{id, t.epoch}
+		e.Value = transaction{key, id, t.epoch}
 	} else {
 		if !first {
 			return false
 		}
 		if t.sessions == nil {
-			t.sessions = make(map[[16]byte]*list.Element)
+			t.sessions = make(map[sessionKey]*list.Element)
 		}
 		if t.recent.Len() == maxTransactionSessions {
 			old := t.recent.Remove(t.recent.Back()).(transaction)
-			delete(t.sessions, old.id.Session)
+			delete(t.sessions, old.key)
 		}
-		t.sessions[id.Session] = t.recent.PushFront(transaction{id, t.epoch})
+		t.sessions[key] = t.recent.PushFront(transaction{key, id, t.epoch})
 	}
 	if t.ctx == nil {
 		t.ctx, t.cancel = context.WithCancel(context.Background())
@@ -67,7 +74,7 @@ func (t *transactions) accept(id protocol.TransactionID, first bool) bool {
 
 // AdmitTransaction holds a first statement like any write. A continuation
 // cannot wait through a cutover. Check it and pin its writer atomically.
-func (p *Plan) AdmitTransaction(ctx context.Context, id protocol.TransactionID, first bool) (int, context.Context, error) {
+func (p *Plan) AdmitTransaction(ctx context.Context, id protocol.TransactionID, first bool, account string) (int, context.Context, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if !first && p.resume != nil {
@@ -76,7 +83,7 @@ func (p *Plan) AdmitTransaction(ctx context.Context, id protocol.TransactionID, 
 	if err := p.waitLocked(ctx); err != nil {
 		return 0, nil, err
 	}
-	if !p.txns.accept(id, first) {
+	if !p.txns.accept(id, first, account) {
 		return 0, nil, ErrTransaction
 	}
 	return p.admitLocked(), p.txns.ctx, nil

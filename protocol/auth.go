@@ -98,7 +98,7 @@ func (s *Server) LoginHello(ctx context.Context, frame []byte, c LoginCommand, f
 			mechanisms = bson.RawValue{Type: bson.TypeArray, Value: v}
 		}
 	}
-	return s.loginReply(frame, c.Name, start, helloReply(c.Name, doc, replica, mechanisms))
+	return s.loginReply(frame, c.Name, start, helloReply(ctx, c.Name, doc, replica, mechanisms))
 }
 
 func (s *Server) loginReply(frame []byte, name string, start time.Time, doc bson.Raw) Response {

@@ -64,6 +64,10 @@ func parseTargets(node yaml.Node) ([]targetConfig, error) {
 				t.Name = value.Value
 			case "uri":
 				t.URI = value.Value
+			case "username":
+				t.Username = value.Value
+			case "password":
+				t.Password = value.Value
 			case "mode":
 				t.Mode = value.Value
 			case "priority":
@@ -79,8 +83,11 @@ func parseTargets(node yaml.Node) ([]targetConfig, error) {
 				}
 				t.ReadPercent = n
 			default:
-				return nil, fmt.Errorf("targets[%d]: unknown setting, use name, uri, mode, priority or read-percent", i)
+				return nil, fmt.Errorf("targets[%d]: unknown setting, use name, uri, username, password, mode, priority or read-percent", i)
 			}
+		}
+		if t.Mode == modeForward && (t.Username != "" || t.Password != "") {
+			return nil, fmt.Errorf("targets[%d]: forward uses the application socket for login", i)
 		}
 		if strings.TrimSpace(t.URI) == "" || (t.Mode != modeForward && t.Mode != modeParse) {
 			return nil, fmt.Errorf("targets[%d]: uri and mode (forward or parse) are required", i)
@@ -125,9 +132,7 @@ func applyFile(flags *flag.FlagSet, path string) ([]targetConfig, error) {
 	return targets, nil
 }
 
-// Normalize both configuration formats before selecting the serving path.
-// A raw connection carries the application's authentication. Parsed targets
-// have separate driver pools with their own configured identities.
+// Normalize flags and YAML before choosing targets and pool identities.
 func (cfg *config) resolveTargets(explicit map[string]bool, split string) error {
 	if cfg.targets == nil {
 		if cfg.uri == "" {
@@ -172,7 +177,7 @@ func (cfg *config) resolveTargets(explicit map[string]bool, split string) error 
 	cfg.uri = first.URI
 	cfg.sources = make(map[string]sourceConfig)
 	cfg.listener = cfg.listen
-	if !explicit["expose"] && (cfg.tokenFile != "" || cfg.authEnabled) {
+	if !explicit["expose"] {
 		cfg.expose = defaultExposure(cfg.listen)
 	}
 	for _, t := range cfg.targets {
@@ -181,9 +186,6 @@ func (cfg *config) resolveTargets(explicit map[string]bool, split string) error 
 		}
 		if len(cfg.sources) > 0 {
 			return errors.New("only one forward target is allowed")
-		}
-		if t.Name != cfg.writer && cfg.tokenFile == "" {
-			return errors.New("a non-writer forward target requires a trusted reloadable listener")
 		}
 		src, err := parseSource(t.URI, "", cfg.listen)
 		if err != nil {
@@ -196,10 +198,8 @@ func (cfg *config) resolveTargets(explicit map[string]bool, split string) error 
 				}
 			}
 		}
+		slices.Sort(src.excluded)
 		if src.setName != "" {
-			if !explicit["expose"] {
-				cfg.expose = defaultExposure(cfg.listen)
-			}
 			if err := src.setExposure(cfg.expose); err != nil {
 				return err
 			}

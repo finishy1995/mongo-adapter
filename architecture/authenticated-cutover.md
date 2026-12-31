@@ -1,44 +1,46 @@
-# Authenticated forward cutover
+# Authenticated writer changes
 
-Enable [application login](../README.md#application-login) before migrating a source that requires SCRAM. The same client URI works across a forward-to-parse switch. Existing verified sockets retain their login, and new sockets authenticate locally once the parsed writer takes over.
+[Application login](../README.md#application-login) and [configuration reload](../README.md#configuration-reload) have separate roles. The application signs in on a MongoDB socket. The administrator uses one private HTTP listener and one bearer token for both account management and reload. Turning off application login leaves reload and its authentication in place.
 
 ## Provisioning
 
-1. Provide at least one identical SCRAM account on the adapter and every target. Match the username, password, authentication database and mechanism. Check privileges independently. Use SCRAM-SHA-256 where available.
-2. Configure the forward endpoint with plain host addresses and the replica set name where applicable. Configure each parsed URI with the service identity that should execute commands. All admitted applications share that target's service privileges, including for split reads. Use separate deployments of the adapter if the applications require different privileges.
-3. Enable `auth-enabled` and set the verifier path, account management token file and private HTTP listener. Use a separate reload token. These are startup settings. A reload, including a forced one, cannot change them.
-4. Register each application account with `PUT /auth/users` on each adapter. With a forward writer, the adapter first signs in through a short-lived Go driver connection and checks the resulting identity. A failed check leaves the registry unchanged. With a parsed writer, enrollment is local. The API never modifies the database's users or roles.
-5. Test permission boundaries before assigning reads to another deployment and again before switching. A successful login or health probe alone cannot establish the permissions required by a workload.
+1. Provision the MongoDB accounts and grants on each deployment. A parsed target without credentials uses each application's enrolled username and password. For a shared service account, provide both credentials on that target. Check the resulting permissions before assigning reads or writes.
+2. Configure a forward endpoint with plain host addresses and a replica set name where applicable. Keep its URI free of credentials. Set `auth-enabled: true`, a writable private account directory and a private administration listener.
+3. Register each application account with `PUT /auth/users` on every adapter. A forward writer verifies the submitted credentials through a short-lived Go driver connection before saving them. With a parsed writer, enrollment is local. The API leaves MongoDB users and grants unchanged.
+4. Protect the account API with loopback access or a trusted TLS terminator. Its built-in HTTP listener receives the password in the request body. Exclude request bodies and authorization headers from logs. Use a private network or encrypted tunnel for application and raw forward traffic. Parsed targets can use TLS through their URIs.
 
-Protect the account API with loopback access or a trusted TLS terminator. The built-in HTTP listener receives the password in the request body. Keep it out of request logs. Protect application and forward traffic on a private network or encrypted tunnel. The raw forward endpoint uses plain TCP. Parsed targets can use TLS through their URIs.
+## Credentials and connection pools
+
+MongoDB drivers [authenticate individual sockets](https://specifications.readthedocs.io/en/latest/auth/auth/). A [SCRAM](https://www.mongodb.com/docs/manual/core/security-scram/) proof answers a particular challenge. Two servers can use different salts for identical accounts. The application keeps its plaintext password and the adapter cannot replay the proof on another server.
+
+The [account registry](../auth/store.go) creates independent salted SCRAM verifiers at enrollment. It also [encrypts the credential](../auth/secrets.go) with AES-256-GCM and a random nonce. The authentication database, username, forward source identifier and enrollment salt bind the ciphertext to that account. The adapter creates a separate random local key at `<auth-file>.key`. The registry and key use mode `0600`. Restrict access to both and their backups. **Possession of both files permits password recovery.** HTTP token rotation leaves this key unchanged.
+
+For [parsed targets](../network/credentials.go), the target's explicit fields take precedence over URI credentials. Missing values come from the authenticated enrollment. A URI `authSource` can select another authentication database. When a credential depends on the enrollment, the worker lazily opens a separate driver pool per target and enrollment. The driver negotiates a fresh login with that deployment. A separate client handles discovery and health probes. A probe cannot establish application privileges.
 
 ## How a socket becomes authorized
 
-MongoDB drivers [authenticate individual sockets](https://specifications.readthedocs.io/en/latest/auth/auth/). A [SCRAM](https://www.mongodb.com/docs/manual/core/security-scram/) proof answers one server challenge. Even servers with identical accounts can have different salts. A proof from a client cannot be reused to sign in to a different backend.
+The [wire handler](../protocol/auth.go) validates the actual command and rebuilds discovery requests before contacting a shared driver. Omitting the [speculative reply](https://specifications.readthedocs.io/en/latest/mongodb-handshake/handshake/#speculative-authentication) lets drivers start ordinary SASL on the application socket. A username supplied during discovery grants no access.
 
-The [wire protocol handler](../protocol/auth.go) validates the command and rebuilds discovery requests before contacting a shared driver. The handshake can negotiate SCRAM mechanisms. Omitting the [speculative reply](https://specifications.readthedocs.io/en/latest/mongodb-handshake/handshake/#speculative-authentication) lets drivers start ordinary SASL on the application socket. A username supplied during discovery grants no access.
-
-| Active writer | Login and dispatch |
+| Writer | Login and dispatch |
 | --- | --- |
-| Forward | The [socket worker](../network/auth.go) opens a dedicated source connection, performs discovery and forwards the client's SCRAM exchange on it. After successful completion, the worker checks [connectionStatus](https://www.mongodb.com/docs/manual/reference/command/connectionstatus/) on that same socket. Exactly one authenticated username and database must match an account enrolled for this source. Raw operations continue on that socket. |
-| Parse | The adapter verifies the client's SCRAM proof against the [local registry](../auth/store.go). Parsed commands use the existing target pools. No application password is needed to check out a connection. |
+| Forward | The [socket worker](../network/auth.go) opens a dedicated connection and forwards SCRAM. It checks [connectionStatus](https://www.mongodb.com/docs/manual/reference/command/connectionstatus/) on that connection. Exactly one authenticated username and database must match an enrolled account. When the enrollment came from another writer, the worker also verifies the saved credential against the current source. |
+| Parse | The adapter checks the client's proof against its local registry. The worker selects the appropriate parsed pool for each operation, including reads, retries and transactions. |
 
-The [router](../network/routes.go) checks the login before selecting a read destination, continuing a cursor, observing a command or admitting a write or transaction. Unauthenticated commands receive code 13. A failed login clears any previous authorization and returns code 18. If a forbidden write cannot receive a reply, the adapter closes the connection. Authentication payloads stay outside the compatibility observer.
+The [router](../network/routes.go) checks login before choosing a destination, continuing a cursor or admitting a write. Unauthenticated commands receive code 13. A rejected login clears previous authorization and returns code 18. A forbidden unacknowledged write closes the socket. Authentication payloads stay outside the compatibility observer.
 
 ## Switching and revocation
 
-- The router checks the account again when a held write or first transaction statement leaves the queue. A forced switch cannot bypass the login check. Existing transactions follow the [normal interruption rules](../README.md#transactions-during-a-writer-change).
-- If the writer changes during SASL, the client must start a new login. A verified application socket can continue on parsed pools after promotion. No proof is replayed.
-- An existing authenticated source socket can finish source reads and cursors. A new local login has no source socket. Its residual forward read share falls back to the parsed writer. An operation requiring a specific raw cursor cannot use an anonymous connection. Set the source read share to zero and finish outstanding cursors before retiring the source.
-- Rotate the password with another `PUT`, or revoke access with `DELETE /auth/users`. Both invalidate the affected account on the adapter before its next dispatch. Commands already sent can finish. Source-side changes do not synchronize automatically. Coordinate changes on each adapter and database, and enroll again if the forward endpoint changes.
-- The private JSON file contains usernames, authentication databases, independent random salts, iteration counts, SCRAM stored keys and server keys, plus a source identifier for forward enrollments. Updates replace the file atomically with mode `0600`. Keep it and its backups private. The registry contains no plaintext passwords. Parsed URI secrets and HTTP tokens require their own protection.
+- A route change uses the [normal transaction rules](../README.md#transactions-during-a-writer-change). A queued write or first transaction statement checks the current configuration and account before dispatch. Read-share changes leave active transactions on the writer.
+- A partial SASL login must start again if the backend changes. A verified socket can continue on parsed pools after promotion. When switching to a forward writer, clients without an authenticated raw connection to it must reconnect.
+- A fresh local login has no raw source connection. Its residual forward read share falls back to the parsed writer. Finish source cursors before removing or replacing their owner.
+- Rotate a password with `PUT` or revoke access with `DELETE /auth/users`. Both invalidate that enrollment and retire its inherited pools. Coordinate password changes on each adapter and database. Admin mutations are serialized with reloads.
 
 ## Verification
 
 Run the focused suite from the repository root on Unix.
 
 ```sh
-go test -race ./auth ./network ./protocol . -run 'Test(PrivateStore|RejectBadStoreAndCredentials|SingleTargetLoginURI|AuthenticatedCutover|RevokeHeldWrite|InspectLogin|AuthenticatedUser|AccountAdministration|AuthConfigAndReload)$' -count=1
+go test -race ./auth ./network ./protocol . -run 'Test(PrivateStore|SealedCredential|RejectBadStoreAndCredentials|SingleTargetLoginURI|AuthenticatedCutover|InheritedCutover|InheritedTargetCredentials|TargetCredentialPriority|RevokeHeldWrite|InspectLogin|AuthenticatedUser|AccountAdministration|AuthConfigAndReload|FullConfigurationReload|TransactionAcrossReloadAndQueuedWrite)$' -count=1
 ```
 
-The [socket tests](../network/auth_test.go) use the Go driver and simulated MongoDB wire servers on ephemeral loopback ports. They cover SCRAM-SHA-256 and SCRAM-SHA-1 in both modes, split reads, promotion, transaction interruption and queueing, rejected logins, rotation and revocation. The tests use independent salts and model an authenticated connection per socket. Real MongoDB role enforcement, TLS termination and production failover remain unverified.
+The [socket tests](../network/auth_test.go) use the Go driver and simulated servers on ephemeral loopback ports. They cover SCRAM-SHA-256 and SCRAM-SHA-1, separate salts, per-user pool reuse, explicit overrides, split reads, writer changes in both directions and revocation. Real MongoDB role enforcement, TLS termination and production failover remain unverified.

@@ -30,7 +30,7 @@ func TestConfig(t *testing.T) {
 }
 
 func TestConfigErrorsAndHelp(t *testing.T) {
-	for _, args := range [][]string{nil, {"-uri="}, {"-uri"}, {"-unknown"}, {"-uri=x", "trailing"}, {"-uri=x", "-plugins=unknown"}, {"-uri=x", "-relay-idle-wake=-1ms"}} {
+	for _, args := range [][]string{nil, {"-uri="}, {"-uri"}, {"-unknown"}, {"-uri=x", "trailing"}, {"-uri=x", "-loglevel=unknown"}, {"-uri=x", "-plugins=unknown"}, {"-uri=x", "-relay-idle-wake=-1ms"}} {
 		if _, err := parseConfig(args, io.Discard); err == nil {
 			t.Errorf("accepted %v", args)
 		}
@@ -51,6 +51,7 @@ func TestConfigErrorsAndHelp(t *testing.T) {
 }
 
 func TestInvalidURIStopsStartup(t *testing.T) {
+	t.Chdir(t.TempDir())
 	var out bytes.Buffer
 	code := run([]string{"-uri=invalid://example:secret@127.0.0.1", "-listen=127.0.0.1:0"}, &out)
 	if code == 0 || !strings.Contains(out.String(), "-uri") || strings.Contains(out.String(), "secret") {
@@ -59,6 +60,7 @@ func TestInvalidURIStopsStartup(t *testing.T) {
 }
 
 func TestListenErrorStopsStartup(t *testing.T) {
+	t.Chdir(t.TempDir())
 	// A private nonexistent socket lets the driver initialize without a live database.
 	uri := "mongodb://" + url.PathEscape(filepath.Join(t.TempDir(), "missing.sock")) + "/"
 	var out bytes.Buffer
