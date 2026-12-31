@@ -194,6 +194,7 @@ func TestUnencodableReply(t *testing.T) {
 func FuzzDecodeCommand(f *testing.F) {
 	ping := document(f, bson.D{{Key: "ping", Value: 1}})
 	f.Add(OP_MSG, msgBody(ping))
+	f.Add(OP_MSG, msgBody(document(f, bson.D{{Key: "saslStart", Value: 1}, {Key: "mechanism", Value: "SCRAM-SHA-256"}, {Key: "payload", Value: []byte("test")}, {Key: "$db", Value: "admin"}})))
 	f.Add(OP_QUERY, queryBody("db.$cmd", ping))
 	f.Add(OP_QUERY, queryBody("db.$cmd", bytes.Repeat(ping, 2)))
 	f.Add(OP_QUERY, queryBody("db.items", ping))
@@ -207,6 +208,8 @@ func FuzzDecodeCommand(f *testing.F) {
 	f.Fuzz(func(t *testing.T, op int32, body []byte) {
 		packet := frame(op, body)
 		InspectLiveCommand(packet)
+		name, _ := CommandName(packet)
+		InspectLogin(packet, name)
 		if c, ok := InspectCommand(packet); ok {
 			if c.Name == "killCursors" {
 				c.SplitKills(packet, func(id int64) bool { return id == 42 })

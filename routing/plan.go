@@ -144,9 +144,15 @@ func (p *Plan) distribute(s Selection) (*distribution, error) {
 }
 
 func (p *Plan) Read() int {
+	return p.ReadForClient(true)
+}
+
+// A client authenticated locally after promotion has no raw login on the
+// old writer. Choose its fallback and account for the read on one snapshot.
+func (p *Plan) ReadForClient(allowForward bool) int {
 	d := p.current.Load()
 	i := d.slots[(d.next.Add(1)-1)%100]
-	if i != d.writer && p.Targets[i].Unavailable.Load() {
+	if i != d.writer && (p.Targets[i].Unavailable.Load() || !allowForward && p.fixed[p.Targets[i].Name].Mode == "forward") {
 		p.Targets[i].Fallbacks.Add(1)
 		i = d.writer
 	}

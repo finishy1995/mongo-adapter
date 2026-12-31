@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"finishy1995/mongo-adapter/auth"
 	"finishy1995/mongo-adapter/library/log"
 	"finishy1995/mongo-adapter/mirror"
 	"finishy1995/mongo-adapter/network"
@@ -22,14 +23,16 @@ import (
 )
 
 type liveRoutes struct {
-	cfg       config
-	router    network.Routes
-	token     string
-	catchUp   routing.CatchUp
-	reloading atomic.Bool
-	observer  *mirror.Observer
-	cancel    context.CancelFunc
-	workers   sync.WaitGroup
+	cfg           config
+	router        network.Routes
+	token         string
+	adminToken    string
+	accountUpdate atomic.Bool
+	catchUp       routing.CatchUp
+	reloading     atomic.Bool
+	observer      *mirror.Observer
+	cancel        context.CancelFunc
+	workers       sync.WaitGroup
 }
 
 func (l *liveRoutes) close() {
@@ -61,14 +64,29 @@ func checkWriter(ctx context.Context, b *network.Backend) error {
 	return nil
 }
 
+func bearerFile(path, setting string) (string, error) {
+	if path == "" {
+		return "", nil
+	}
+	data, err := os.ReadFile(path)
+	token := strings.TrimSpace(string(data))
+	if err != nil || len(token) < 16 || strings.ContainsAny(token, " \r\n\t") {
+		return "", errors.New(setting + " must contain a private bearer token of at least 16 characters")
+	}
+	return token, nil
+}
+
 func openRoutes(parent context.Context, cfg config, ready <-chan struct{}) (*liveRoutes, error) {
-	var token string
-	if cfg.tokenFile != "" {
-		data, err := os.ReadFile(cfg.tokenFile)
-		token = strings.TrimSpace(string(data))
-		if err != nil || len(token) < 16 || strings.ContainsAny(token, " \r\n\t") {
-			return nil, errors.New("reload-token-file must contain a private bearer token of at least 16 characters")
-		}
+	token, err := bearerFile(cfg.tokenFile, "reload-token-file")
+	if err != nil {
+		return nil, err
+	}
+	admin, err := bearerFile(cfg.adminTokenFile, "admin-token-file")
+	if err != nil {
+		return nil, err
+	}
+	if admin != "" && admin == token {
+		return nil, errors.New("admin and reload tokens must be distinct")
 	}
 	ctx, cancel := context.WithCancel(parent)
 	l := &liveRoutes{cfg: cfg, cancel: cancel}
@@ -78,9 +96,18 @@ func openRoutes(parent context.Context, cfg config, ready <-chan struct{}) (*liv
 			l.close()
 		}
 	}()
-	l.token = token
+	l.token, l.adminToken = token, admin
 	l.observer = mirror.NewObserver()
 	l.router = network.Routes{Backends: make([]network.Backend, len(cfg.targets)), Switchable: l.token != "", Timeout: cfg.readTimeout, Observe: l.observer.Observe}
+	if cfg.authEnabled {
+		l.router.Auth, err = auth.Open(cfg.authFile)
+		if err != nil {
+			return nil, err
+		}
+		if admin == "" && l.router.Auth.Empty() {
+			return nil, errors.New("empty auth-file requires -admin-token-file and -http-listen to enroll users")
+		}
+	}
 	targets := make([]*routing.Target, len(cfg.targets))
 	for i, t := range cfg.targets {
 		b := &l.router.Backends[i]
@@ -110,7 +137,6 @@ func openRoutes(parent context.Context, cfg config, ready <-chan struct{}) (*liv
 		})
 		l.workers.Go(func() { b.Cursors.Maintain(ctx) })
 	}
-	var err error
 	l.router.Plan, err = routing.New(targets, cfg.selection())
 	if err != nil {
 		return nil, err
@@ -133,6 +159,7 @@ func (l *liveRoutes) reload(ctx context.Context, force bool) error {
 		return errors.New("invalid configuration, active routes unchanged")
 	}
 	if base.listen != next.listen || base.httpListen != next.httpListen || base.expose != next.expose ||
+		base.authEnabled != next.authEnabled || base.authFile != next.authFile || base.adminTokenFile != next.adminTokenFile ||
 		base.logLevel != next.logLevel || base.pluginNames != next.pluginNames || base.tokenFile != next.tokenFile ||
 		base.relayIdleWake != next.relayIdleWake || base.readTimeout != next.readTimeout || len(base.targets) != len(next.targets) {
 		return errors.New("changes to server settings or target membership require a restart")

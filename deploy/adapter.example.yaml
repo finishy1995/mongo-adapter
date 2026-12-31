@@ -13,7 +13,12 @@ targets:
 write-target: legacy
 # One pause including drain. A forced reload can leave old writes in flight.
 switch-delay: 100ms
-# Enable only on a trusted listener with no client-side authentication.
+# Match at least one SCRAM username, password, authSource and mechanism
+# on the adapter and every target. Protect the HTTP listener before enabling.
+# auth-enabled: true
+# auth-file: /var/lib/mongo-adapter/users.json
+# admin-token-file: /etc/mongo-adapter/accounts.token
+# The account API and reload API require separate private tokens.
 # Mount a private bearer token file before enabling POST /reload.
 # reload-token-file: /etc/mongo-adapter/reload.token
 listen: '0.0.0.0:27017'

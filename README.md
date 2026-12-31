@@ -8,12 +8,14 @@ A Go proxy for MongoDB with a single writer, weighted reads and live writer chan
 
 Use Go 1.25 or later. Keep the application and administration listeners private. Translation shares the upstream account with every connected client.
 
+**We recommend at least one identical SCRAM account on the adapter and every target.** Match the username, password, authentication database (`authSource`) and enabled SCRAM mechanism. Prefer SCRAM-SHA-256 where supported. Verify the intended privileges on each deployment. Each server generates its own salt. Never copy password hashes between servers.
+
 ```sh
 go build -o mongo-adapter .
 ./mongo-adapter -config=adapter.yaml
 ```
 
-For a single parsed target you can also use `./mongo-adapter -uri='mongodb://127.0.0.1:27017' -listen=127.0.0.1:37017 -expose=127.0.0.1:37017`. A single forward target uses the dedicated raw gnet relay.
+For a single parsed target you can also use `./mongo-adapter -uri='mongodb://127.0.0.1:27017' -listen=127.0.0.1:37017 -expose=127.0.0.1:37017`. A single forward target uses the dedicated raw gnet relay when adapter login is disabled.
 
 ## Target configuration
 
@@ -56,6 +58,9 @@ For cutover, connect clients to `mongodb://127.0.0.1:37017/?directConnection=tru
 | `read-percent` | Integer 0–100, default 0. Shares are allocated in priority order. The writer takes leftover points. |
 | `switch-delay` | One write pause **including** drain, default `100ms`. Accepts Go durations from `0s` to `1h`. Zero requires an idle writer unless forced. |
 | `read-timeout` | Timeout for driver-routed reads, default `10s`. |
+| `auth-enabled` | Require application login on every connection, default `false`. Applies to both modes, with or without live switching. |
+| `auth-file` | Local SCRAM verifier file, default `.mongo-adapter/users.json` relative to the working directory. |
+| `admin-token-file` | Private bearer token for managing accounts. Requires `auth-enabled` and `http-listen`. Use a separate token from `reload-token-file`. |
 | `reload-token-file` | Path to a file containing the private bearer token for `POST /reload`. Setting it enables live routing at startup. Requires a configuration file, multiple targets and an HTTP listener. Defaults to disabled. |
 | `plugins`, `loglevel` | Optional `status,tps` logging and log level (default `INFO`). |
 | `relay-idle-wake` | Optional local event-loop wake interval. Off by default, consumes additional CPU. |
@@ -72,16 +77,53 @@ For split reads, the original target owns subsequent batches across sockets and 
 
 Raw responses and commands outside the split policy keep their native cursor IDs. A reloadable adapter remembers the 4,096 most recent native IDs and their owners. If two deployments issue the same native ID, the latest reply wins. An unknown native ID goes to the current writer. Finish long scans before cutover if these limits could apply.
 
-### Authentication and transactions
+### Application login
 
-Keep the MongoDB listener private. On a reloadable route, every application connects without MongoDB credentials. Allow only trusted applications that can share database privileges. Each `parse` target can use its own service credentials in the target URI. A `forward` source requiring client authentication cannot use live switching in this release. Keep the source's authentication enabled and use a compatible route. A parsed read uses its configured identity independently of source authentication. The [authenticated cutover study](architecture/authenticated-cutover.md) describes a single-principal SCRAM prototype available only in tests.
+The default `auth-enabled: false` adds no adapter login requirement. Existing fixed forward connections still authenticate directly to MongoDB if required. Reloadable listeners without adapter authentication accept only clients without credentials. Keep those listeners private. Enable login for an authenticated forward migration or to protect parsed reads.
+
+Add the following settings to the adapter YAML. The account API also works with a single target and no reload token.
+
+```yaml
+auth-enabled: true
+auth-file: /var/lib/mongo-adapter/users.json
+admin-token-file: /etc/mongo-adapter/accounts.token
+http-listen: '127.0.0.1:8080'
+```
+
+Create a private random token of at least 16 non-whitespace characters. Mount the verifier **directory** writable by the adapter and persist it across restarts. A missing file starts with an empty registry that denies all application traffic. To run without an account API, supply an existing private, nonempty verifier file. Changes to login settings and token files require a restart. Neither reload nor `force` can change them.
+
+The adapter stores usernames, authentication databases and salted SCRAM-SHA-256 and SCRAM-SHA-1 verifiers in a private file with mode `0600`. This file contains no plaintext passwords. Protect the file and its backups. Parsed backend URIs and HTTP tokens are managed separately.
+
+Use `PUT /auth/users` to create an account or rotate its password. `POST` is also accepted. The JSON fields are `username`, `password` and optional `authSource` (default `admin`). The example prompts for a password without putting it in the command line, YAML or shell history. Use loopback or a trusted TLS terminator. The built-in HTTP listener has no TLS.
+
+```sh
+python3 - <<'PY'
+import getpass, json, pathlib, urllib.request
+token = pathlib.Path("/etc/mongo-adapter/accounts.token").read_text().strip()
+body = {"username": "orders", "authSource": "admin", "password": getpass.getpass()}
+req = urllib.request.Request("http://127.0.0.1:8080/auth/users", method="PUT",
+    headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"},
+    data=json.dumps(body).encode())
+print(urllib.request.urlopen(req, timeout=10).status)
+PY
+```
+
+For removal, use `DELETE /auth/users` with only `username` and `authSource`. Success returns HTTP 200. Rotation and deletion invalidate old logins, including queued writes, before their next dispatch. Already dispatched commands can finish. The API changes only the local registry. It never creates or modifies MongoDB users.
+
+Applications use their existing MongoDB URI credentials, for example `mongodb://orders:<percent-encoded-password>@127.0.0.1:37017/shop?authSource=admin&directConnection=true&retryWrites=false`. Set [`authSource`](https://www.mongodb.com/docs/manual/reference/connection-string-options/#authentication-options) explicitly if the login database differs from the database in the URI. Discovery works before login. An unauthenticated command receives code 13, an unsuccessful login receives code 18, and a forbidden unacknowledged write closes the socket.
+
+- **Forward writer.** Create the MongoDB user first. Enrollment checks the submitted credentials against the active source and refuses the update on failure. Each login uses native SCRAM on the client's dedicated source socket and verifies the authenticated username and database against the local registry. Register the account again after changing the source password or source endpoint. Keep the forward URI free of credentials.
+- **Parsed writer.** The adapter checks local SCRAM verifiers. Every logged-in account uses the configured target URI's service identity, including for split reads. **Only enroll users who can share those database privileges.** MongoDB roles from the source are not copied. Keep backend credentials in the protected deployment configuration.
+- **After a forward-to-parse switch.** Verified connections continue with their existing adapter login. New connections authenticate locally, without needing the old writer. A partial login cannot continue on a different writer. A fresh connection without a source login uses the parsed writer for any residual forward read share. See the [authentication design and tests](architecture/authenticated-cutover.md).
+
+### Transaction support
 
 | Writer and configuration | Application authentication | Explicit multi-document transactions |
 | --- | --- | --- |
-| Fixed `forward` | Passed through to the source | Transaction commands and session IDs pass through to the writer. Transaction reads stay on that writer even with read splitting. |
-| Fixed `parse` | Upstream service account | Unsupported. Translation replaces the client session and cannot preserve a transaction across commands. |
-| Reloadable `forward` | Client authentication rejected | Passes transaction frames unchanged to the writer until a writer change interrupts them. |
-| Reloadable `parse` | Upstream service account | Preserves the client session UUID and transaction fields for the current writer. Tested with simulated replica sets only. |
+| Fixed `forward` | Native MongoDB login, plus local enrollment when enabled | Transaction commands and session IDs pass through to the writer. Transaction reads stay on that writer even with read splitting. |
+| Fixed `parse` | Optional local SCRAM | Unsupported. Use a reloadable route for transaction session tracking. |
+| Reloadable `forward` | Native SCRAM and local enrollment when enabled | Passes transaction frames unchanged to the writer until a writer change interrupts them. |
+| Reloadable `parse` | Optional local SCRAM | Preserves the client session UUID and transaction fields for the current writer. Tested with simulated replica sets only. |
 
 The fixed forward route retains the client's authentication socket. For a replica set it rewrites discovery to the adapter and retires sockets after an election. Use a reachable `expose` address. Disable compression for multi-target routing. For reloadable routes use `directConnection=true` without pinning a replica set name. The adapter advertises the current writer's replica set name when available and limits discovery to the adapter endpoint.
 
@@ -152,7 +194,7 @@ The wait holds one current request per socket and uses the normal bounded socket
 
 ### TODO
 
-- [ ] Support authenticated applications during a live writer change, including authenticated forward sources. Preserve authorization boundaries on parsed reads and after switching. Test existing connections, newly opened connections and failed authentication without weakening source authentication.
+- [ ] Support distinct parsed service identities for applications that cannot share privileges. Verify role enforcement against isolated authenticated replica sets.
 - [ ] Coordinate writer changes across multiple adapter instances. All instances must hold new writes and drain in-flight writes before checking the final CDC watermark. Release held writes only after a shared decision on the writer and routing generation. Prevent disconnected or restarting instances with stale configuration from writing to the previous target. Test delayed, failed and restarted instances to verify that the two targets never accept application writes concurrently.
 
 ## HTTP monitoring
@@ -162,10 +204,12 @@ The wait holds one current request per socket and uses the normal bounded socket
 | Endpoint | Result |
 | --- | --- |
 | `GET /health` | HTTP 200 when the writer is healthy, 503 on startup, writer probe failure or shutdown. An unhealthy reader does not take the writer offline. |
-| `GET /status` | Uptime, traffic, current writer and priority-sorted targets. Each includes `primary`, `ok`, requested and effective read percentages, initial reads, fallback and writer-command counts. |
+| `GET /status` | Uptime, traffic, `auth_enabled`, current writer and priority-sorted targets. Each includes `primary`, `ok`, requested and effective read percentages, initial reads, fallback and writer-command counts. |
 | `GET /compatibility` | Multi-target advisory findings, sorted by frequency. |
 | `POST /reload` | Bearer token required. Runs the safety scan and returns routing status on success. Disabled routes return 404. |
 | `POST /reload?force=true` | Same authentication. Bypasses retry and drain checks once. Switches at the configured deadline if the other checks pass. |
+| `PUT` or `POST /auth/users` | Create or rotate a local account with the admin bearer token. Disabled routes return 404. |
+| `DELETE /auth/users` | Revoke a local account with the admin bearer token. |
 
 Inspect `routing.generation`, `switch_delay_ms`, `switching_to`, `in_flight`, `waiting` and `unconfirmed` during migration. Writer commands include conservative fallbacks such as DDL and unclassified requests. The cumulative `unconfirmed` count includes writes with no reply. A new unknown outcome during drain vetoes a normal switch. Check earlier uncertain outcomes separately. Monitor external CDC lag independently.
 

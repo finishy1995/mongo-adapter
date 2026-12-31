@@ -1,17 +1,20 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"finishy1995/mongo-adapter/auth"
 	"finishy1995/mongo-adapter/library/log"
 	"finishy1995/mongo-adapter/network"
 	"finishy1995/mongo-adapter/plugins"
@@ -49,14 +52,19 @@ type health struct {
 
 type status struct {
 	health
-	Uptime  int64           `json:"uptime_seconds"`
-	Traffic plugins.Traffic `json:"traffic"`
-	Targets []targetStatus  `json:"targets"`
-	Routing *routing.Status `json:"routing,omitempty"`
+	AuthEnabled bool            `json:"auth_enabled"`
+	Uptime      int64           `json:"uptime_seconds"`
+	Traffic     plugins.Traffic `json:"traffic"`
+	Targets     []targetStatus  `json:"targets"`
+	Routing     *routing.Status `json:"routing,omitempty"`
 }
 
 func (a *statusAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
+	if r.URL.Path == "/auth/users" && a.live != nil && a.live.adminToken != "" && a.live.router.Auth != nil {
+		a.manageUser(w, r)
+		return
+	}
 	if r.URL.Path == "/reload" && a.live != nil && a.live.token != "" {
 		a.reload(w, r)
 		return
@@ -78,9 +86,16 @@ func (a *statusAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s := status{Uptime: int64(time.Since(a.started).Seconds())}
 	s.Mode, s.PrimaryOK = "translation", a.primaryOK.Load()
 	if a.live != nil {
+		s.AuthEnabled = a.live.router.Auth != nil
 		p := a.live.router.Plan
 		st := p.Status()
 		s.Mode, s.Writer, s.Routing = "routing", st.Writer, &st
+		if len(st.Routes) == 1 {
+			s.Mode = "translation"
+			if st.Routes[0].Mode == modeForward {
+				s.Mode = "forward"
+			}
+		}
 		for _, t := range st.Routes {
 			backend := p.Targets[p.Index(t.Name)]
 			ok := !backend.Unavailable.Load()
@@ -115,15 +130,78 @@ func (a *statusAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(s)
 }
 
+func authorized(w http.ResponseWriter, r *http.Request, token string) bool {
+	if token == "" || len(r.Header.Values("Authorization")) != 1 ||
+		subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+token)) != 1 {
+		w.Header().Set("WWW-Authenticate", "Bearer")
+		w.WriteHeader(http.StatusUnauthorized)
+		return false
+	}
+	return true
+}
+
+func (a *statusAPI) manageUser(w http.ResponseWriter, r *http.Request) {
+	if !authorized(w, r, a.live.adminToken) {
+		return
+	}
+	if r.Method != http.MethodPut && r.Method != http.MethodPost && r.Method != http.MethodDelete {
+		w.Header().Set("Allow", "PUT, POST, DELETE")
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	fail := func(code int, msg string) {
+		w.WriteHeader(code)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
+	}
+	if r.URL.RawQuery != "" {
+		fail(http.StatusBadRequest, "send account fields in the JSON body only")
+		return
+	}
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(5 * time.Second))
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 16<<10))
+	defer clear(body)
+	var input struct {
+		auth.Principal
+		Password string `json:"password"`
+	}
+	input.Database = "admin"
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.DisallowUnknownFields()
+	if err != nil || dec.Decode(&input) != nil || dec.Decode(new(any)) != io.EOF ||
+		!input.Valid() || (r.Method == http.MethodDelete) != (input.Password == "") {
+		fail(http.StatusBadRequest, "invalid account request")
+		return
+	}
+	if !a.live.accountUpdate.CompareAndSwap(false, true) {
+		fail(http.StatusConflict, "account update already in progress")
+		return
+	}
+	defer a.live.accountUpdate.Store(false)
+	if r.Method == http.MethodDelete {
+		err = a.live.router.Auth.Delete(input.Principal)
+	} else {
+		err = a.live.router.SetUser(r.Context(), input.Principal, input.Password)
+	}
+	switch err {
+	case nil:
+		_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
+	case auth.ErrInvalid:
+		fail(http.StatusBadRequest, "invalid account request")
+	case auth.ErrLogin:
+		fail(http.StatusBadGateway, "could not verify the account on the forward writer")
+	default:
+		fail(http.StatusInternalServerError, "cannot persist account update")
+	}
+}
+
 func (a *statusAPI) reload(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", "POST")
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+a.live.token)) != 1 {
-		w.Header().Set("WWW-Authenticate", "Bearer")
-		w.WriteHeader(http.StatusUnauthorized)
+	if !authorized(w, r, a.live.token) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")

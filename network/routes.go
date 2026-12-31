@@ -8,6 +8,7 @@ import (
 	"net"
 	"time"
 
+	"finishy1995/mongo-adapter/auth"
 	"finishy1995/mongo-adapter/protocol"
 	"finishy1995/mongo-adapter/routing"
 
@@ -18,6 +19,7 @@ import (
 // Routes owns stable connections and cursor pools. Plan replaces just the
 // target selection, so changing priority never reassigns an existing cursor.
 type Routes struct {
+	Auth       *auth.Store
 	Plan       *routing.Plan
 	Backends   []Backend
 	Switchable bool
@@ -36,6 +38,7 @@ type Backend struct {
 }
 
 type routedSocket struct {
+	login        loginState
 	conn         net.Conn
 	stop         func() bool
 	endRetryScan func()
@@ -52,6 +55,7 @@ func (d *routedSocket) close() {
 }
 
 func (d *routedSocket) retireUpstream() {
+	d.login.raw = false
 	if d.stop != nil {
 		d.stop()
 		d.stop = nil
@@ -120,26 +124,40 @@ func (r *Routes) parsedRead(ctx context.Context, i int, c protocol.RoutedCommand
 // DDL, writes in pipelines and legacy writes all take the writer admission path.
 func (r *Routes) execute(ctx context.Context, server *protocol.Server, session *protocol.Session, socket *routedSocket, frame []byte) protocol.Response {
 	start := time.Now()
+	name, _ := protocol.CommandName(frame)
+	if r.Auth != nil {
+		if resp, handled := r.login(ctx, server, session, socket, frame, name); handled {
+			return resp
+		}
+	}
 	if len(frame) == 0 {
 		if socket.stream != nil {
 			return socket.receive(ctx, server, nil, socket.streamName, start, socket.stream)
 		}
 		return server.Execute(ctx, session, nil) // exhaust owns its original client
 	}
-	name, _ := protocol.CommandName(frame)
 	var command protocol.LiveCommand
-	if r.Switchable {
+	if r.Switchable || r.Auth != nil {
 		var ok bool
 		command, ok = protocol.InspectLiveCommand(frame)
 		if !ok {
 			return server.CommandFailure(frame, name, 20, "unsupported live command, authentication or invalid transaction metadata")
 		}
-		if command.Retryable && socket.endRetryScan == nil {
+		if r.Switchable && command.Retryable && socket.endRetryScan == nil {
 			socket.endRetryScan = r.Plan.ObserveSafety(routing.RetryableWrites)
 		}
 	}
 	if r.Observe != nil {
 		r.Observe(name, frame)
+	}
+	if command.Transaction && !r.Switchable && r.Backends[r.Plan.Writer()].Address == "" {
+		return server.CommandFailure(frame, name, 20, "fixed parsed routes do not support transactions")
+	}
+	// Enabling authentication on a single target must not introduce
+	// split-read cursor rewriting or change its translation policy.
+	if len(r.Backends) == 1 && r.Auth != nil {
+		r.Plan.Targets[0].Commands.Add(1)
+		return r.send(ctx, server, session, socket, 0, frame, name, start)
 	}
 	if command.Transaction {
 		return r.transaction(ctx, server, session, socket, frame, name, start, command)
@@ -170,7 +188,7 @@ func (r *Routes) execute(ctx context.Context, server *protocol.Server, session *
 				}
 				return r.send(ctx, server, session, socket, r.nativeOwner(id), frame, name, start)
 			case cmd.CanServeRead():
-				i := r.Plan.Read()
+				i := r.Plan.ReadForClient(r.Auth == nil || socket.login.raw)
 				if r.Backends[i].Address != "" {
 					return r.send(ctx, server, session, socket, i, frame, name, start)
 				}
@@ -183,6 +201,10 @@ func (r *Routes) execute(ctx context.Context, server *protocol.Server, session *
 	i, err := r.Plan.Admit(ctx)
 	if err != nil {
 		return protocol.Response{}
+	}
+	if r.Auth != nil && !r.Auth.Active(socket.login.account) {
+		r.Plan.Done(true)
+		return denyLogin(server, session, socket, frame, name, 13)
 	}
 	var resp protocol.Response
 	if b := &r.Backends[i]; command.Retryable && b.Address == "" {
@@ -206,6 +228,10 @@ func (r *Routes) transaction(ctx context.Context, server *protocol.Server, sessi
 	}
 	if err != nil {
 		return protocol.Response{}
+	}
+	if r.Auth != nil && !r.Auth.Active(socket.login.account) {
+		r.Plan.FinishTransaction(epoch, true)
+		return denyLogin(server, session, socket, frame, name, 13)
 	}
 	call, cancel := context.WithCancel(ctx)
 	stop := context.AfterFunc(epoch, cancel)
@@ -273,7 +299,19 @@ func (r *Routes) send(ctx context.Context, server *protocol.Server, session *pro
 	if b.Address == "" {
 		return server.Execute(protocol.WithClient(ctx, b.Client), session, frame)
 	}
+	if r.Auth != nil && (!socket.login.raw || socket.conn == nil) {
+		if r.Plan.Writer() == i {
+			// Only a fresh connection can authenticate again after a raw
+			// transaction was interrupted and promotion rolled back.
+			return protocol.Response{}
+		}
+		return server.CommandFailure(frame, name, 13, "authenticated source connection required")
+	}
 	session.SetContext(nil)
+	return socket.forward(ctx, server, b, frame, name, start)
+}
+
+func (socket *routedSocket) forward(ctx context.Context, server *protocol.Server, b *Backend, frame []byte, name string, start time.Time) protocol.Response {
 	if socket.conn == nil {
 		dial, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()

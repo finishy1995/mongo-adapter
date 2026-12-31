@@ -126,8 +126,8 @@ func applyFile(flags *flag.FlagSet, path string) ([]targetConfig, error) {
 }
 
 // Normalize both configuration formats before selecting the serving path.
-// Fixed raw authentication stays on the writer. Reloadable listeners use
-// independent, trusted connections for every raw target.
+// A raw connection carries the application's authentication. Parsed targets
+// have separate driver pools with their own configured identities.
 func (cfg *config) resolveTargets(explicit map[string]bool, split string) error {
 	if cfg.targets == nil {
 		if cfg.uri == "" {
@@ -172,7 +172,7 @@ func (cfg *config) resolveTargets(explicit map[string]bool, split string) error 
 	cfg.uri = first.URI
 	cfg.sources = make(map[string]sourceConfig)
 	cfg.listener = cfg.listen
-	if !explicit["expose"] && cfg.tokenFile != "" {
+	if !explicit["expose"] && (cfg.tokenFile != "" || cfg.authEnabled) {
 		cfg.expose = defaultExposure(cfg.listen)
 	}
 	for _, t := range cfg.targets {

@@ -40,7 +40,7 @@ func newWireNode(t *testing.T, wire, n int, setName string, answer func(string, 
 	return newSocketNode(t, wire, n, setName, func() wireAnswer { return answer })
 }
 
-func newSocketNode(t *testing.T, wire, n int, setName string, open func() wireAnswer) *readNode {
+func newSocketNode(t *testing.T, wire, n int, setName string, open func() wireAnswer, mechanisms ...string) *readNode {
 	t.Helper()
 	ln := listenTest(t)
 	node := &readNode{addr: ln.Addr().String()}
@@ -70,6 +70,9 @@ func newSocketNode(t *testing.T, wire, n int, setName string, open func() wireAn
 							"maxWriteBatchSize": 100_000, "logicalSessionTimeoutMinutes": 30}
 						if setName != "" {
 							doc["setName"], doc["hosts"], doc["primary"], doc["me"] = setName, bson.A{node.addr}, node.addr, node.addr
+						}
+						if len(mechanisms) > 0 {
+							doc["saslSupportedMechs"] = mechanisms
 						}
 					case name == "endSessions" || name == "ping":
 					default:

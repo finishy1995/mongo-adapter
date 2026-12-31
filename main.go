@@ -24,6 +24,8 @@ type config struct {
 	uri, listen, expose, logLevel           string
 	httpListen, tokenFile, pluginNames      string
 	writer, mirrorURI                       string
+	authEnabled                             bool
+	authFile, adminTokenFile                string
 	args                                    []string
 	switchDelay, relayIdleWake, readTimeout time.Duration
 	metrics                                 *plugins.Metrics
@@ -38,7 +40,7 @@ func parseConfig(args []string, stderr io.Writer) (config, error) {
 	flags := flag.NewFlagSet("mongo-adapter", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	path := flags.String("config", "", "YAML file with targets (name, mode, uri, priority, read-percent) and optional flag settings")
-	flags.StringVar(&cfg.httpListen, "http-listen", "", "private status listener, also POST /reload if a token file is set")
+	flags.StringVar(&cfg.httpListen, "http-listen", "", "private status and administration listener")
 	flags.StringVar(&cfg.uri, "uri", "", "upstream MongoDB URI (required without YAML targets)")
 	flags.StringVar(&cfg.listen, "listen", "0.0.0.0:27017", "local listen address")
 	flags.StringVar(&cfg.expose, "expose", "127.0.0.1:27017", "address advertised to clients")
@@ -47,6 +49,9 @@ func parseConfig(args []string, stderr io.Writer) (config, error) {
 	split := flags.String("read-split", "100:0", "legacy read percentages, e.g. 30:70")
 	flags.StringVar(&cfg.writer, "write-target", "", "writer name (default highest priority)")
 	flags.StringVar(&cfg.tokenFile, "reload-token-file", "", "bearer token file to enable POST /reload on a trusted listener")
+	flags.BoolVar(&cfg.authEnabled, "auth-enabled", false, "require MongoDB SCRAM login on every application socket")
+	flags.StringVar(&cfg.authFile, "auth-file", ".mongo-adapter/users.json", "private application SCRAM verifier file")
+	flags.StringVar(&cfg.adminTokenFile, "admin-token-file", "", "private bearer token file for /auth/users")
 	flags.DurationVar(&cfg.switchDelay, "switch-delay", 100*time.Millisecond, "write pause including drain, force switches at the deadline even with outstanding writes")
 	flags.DurationVar(&cfg.readTimeout, "read-timeout", 10*time.Second, "timeout for driver-routed reads")
 	flags.DurationVar(&cfg.relayIdleWake, "relay-idle-wake", 0, "local idle event loop wake interval (0 disables)")
@@ -82,6 +87,12 @@ func parseConfig(args []string, stderr io.Writer) (config, error) {
 	if cfg.tokenFile != "" && (*path == "" || cfg.httpListen == "" || len(cfg.targets) < 2) {
 		return cfg, errors.New("-reload-token-file requires -config, -http-listen and multiple targets")
 	}
+	if cfg.adminTokenFile != "" && (!cfg.authEnabled || cfg.httpListen == "") {
+		return cfg, errors.New("-admin-token-file requires -auth-enabled and -http-listen")
+	}
+	if cfg.authEnabled && strings.TrimSpace(cfg.authFile) == "" {
+		return cfg, errors.New("-auth-file must name a private SCRAM verifier file")
+	}
 	cfg.metrics, err = plugins.New(cfg.pluginNames)
 	return cfg, err
 }
@@ -113,7 +124,7 @@ func serve(cfg config) error {
 		go cfg.metrics.Run(ctx)
 		hook = cfg.metrics.Observe
 	}
-	if len(cfg.targets) > 1 {
+	if len(cfg.targets) > 1 || cfg.authEnabled {
 		return serveRoutes(ctx, cfg, hook)
 	}
 	var rs *network.ReplicaSet

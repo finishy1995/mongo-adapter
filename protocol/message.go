@@ -101,12 +101,18 @@ func runCommand(ctx context.Context, database, name string, cmd any, handshake b
 	if !handshake {
 		return result, nil
 	}
+	return helloReply(name, result, ctx.Value(liveHelloKey{}) == true, nil), nil
+}
 
+func helloReply(name string, result bson.Raw, replica bool, mechanisms any) bson.Raw {
 	// Advertise only the adapter, even when the upstream is a replica set.
 	response := bson.M{
 		"ok": 1, "hosts": []string{exposeAddr}, "primary": exposeAddr, "me": exposeAddr,
 	}
-	if ctx.Value(liveHelloKey{}) == true {
+	if mechanisms != nil {
+		response["saslSupportedMechs"] = mechanisms
+	}
+	if replica {
 		if setName, ok := result.Lookup("setName").StringValueOK(); ok && setName != "" {
 			response["setName"] = setName
 		}
@@ -128,5 +134,5 @@ func runCommand(ctx context.Context, database, name string, cmd any, handshake b
 			response[key] = int32(min(n, limit))
 		}
 	}
-	return encodeReply(response), nil
+	return encodeReply(response)
 }
