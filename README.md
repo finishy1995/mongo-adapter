@@ -46,7 +46,7 @@ Check replication progress and key business records at every stage, including cu
 
 ![02B. In this 100 ms example on one adapter, the old write finishes at 60 ms. A write arriving at 30 ms waits about 70 ms before going to the new writer.](architecture/use-cases/cutover.svg)
 
-The 100 ms interval in figure 02B is the [switch window](#what-happens-to-a-write-during-the-switch) for a single adapter. Check your replication tool separately to confirm that the new database has caught up.
+Figure 02B shows the default 100 ms [switch window](#what-happens-to-a-write-during-the-switch) for a single adapter. You can adjust it with `switch-delay`. Check your replication tool separately to confirm that the new database has caught up.
 
 <details>
 <summary>Show the five illustrated steps from initial sync to rollback</summary>
