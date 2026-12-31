@@ -21,7 +21,7 @@ You can run mongo-adapter on a separate server or on the same machine as the app
 - **Requests queue up or time out after maintenance.** When a pool runs out of available connections, slow reconnection can prolong an outage. Some [older drivers](https://pymongo.readthedocs.io/en/4.0/changelog.html) lack [`maxConnecting`](https://www.mongodb.com/docs/manual/administration/connection-pool-overview/), which controls how many connections a pool can open at once.
 - **Pool settings vary by driver.** For example, the [current C++ driver documentation](https://www.mongodb.com/docs/languages/cpp/cpp-driver/current/connect/connection-pools/) omits `maxIdleTimeMS`, the limit on how long a connection can sit idle.
 
-mongo-adapter translates supported legacy requests and lets you configure TLS and the database connection pool independently. If you use a separate server, [protect the connection between the application and the adapter](#legacy-drivers-and-tls) as well.
+mongo-adapter translates these legacy requests and lets you configure TLS and the database connection pool independently. If you use a separate server, [protect the connection between the application and the adapter](#legacy-drivers-and-tls) as well.
 
 ### Version upgrades and database migrations
 

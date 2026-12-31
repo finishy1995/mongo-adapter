@@ -21,7 +21,7 @@ mongo-adapter 可以部署在独立的服务器上，也可以像下图这样和
 - **维护后请求排队、超时。** 可用连接耗尽时，重建连接太慢会延长业务中断时间。部分[老驱动](https://pymongo.readthedocs.io/en/4.0/changelog.html)无法用 [`maxConnecting`](https://www.mongodb.com/docs/manual/administration/connection-pool-overview/) 调整同时新建的连接数。
 - **连接池参数不通用。** 例如，[官方 C++ 驱动当前的文档](https://www.mongodb.com/docs/languages/cpp/cpp-driver/current/connect/connection-pools/)未列出设置连接最长空闲时间的 `maxIdleTimeMS`。
 
-mongo-adapter 可以转换部分旧式请求，并独立配置数据库侧的 TLS 和连接池。跨机器部署时，还需[保护应用到 adapter 之间的连接](#老驱动与-tls)。
+mongo-adapter 可以转换这些旧式请求，并独立配置数据库侧的 TLS 和连接池。跨机器部署时，还需[保护应用到 adapter 之间的连接](#老驱动与-tls)。
 
 ### 版本升级与数据库迁移
 
