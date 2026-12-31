@@ -105,9 +105,9 @@ First check that each application's driver, TLS settings and credentials support
 
 Direct connections do not follow writer changes made through `POST /reload`. If you need to switch back to the old database, include those applications in the rollback procedure in step 5.
 
-**Bypassing the adapter at any stage.** Test direct connectivity, driver compatibility and authentication ahead of time. If the adapter fails, point the application's connection string at the current writer. If the active writer is uncertain during cutover, pause writes and verify it first. Switching directly to the old database after the new one has accepted writes can leave recent data behind.
-
 </details>
+
+**Can I bypass the adapter if it fails at any stage?** Yes. At any step, you can point the application's MongoDB connection string (URI) directly at the current production database. **Connect to the old database** from step 1 until the switch takes effect in step 4. **Connect to the new database** from then on, including steps 5 and 6.
 
 ### Read scaling and disaster recovery drills
 
